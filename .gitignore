@@ -1,0 +1,9 @@
+*-debug.log
+.gradle/
+.kotlin/
+.build-outputs/
+*/build/
+build/
+*.apk
+*.aab
+/local.properties

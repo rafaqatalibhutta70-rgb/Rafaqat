@@ -1,0 +1,6 @@
+{
+  "name": "Vibza",
+  "description": "Vibza — Original short-form vertical clips platform with creator studio, community feed, real-time messaging, and Creator Partner Program.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
