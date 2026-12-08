@@ -1,0 +1,150 @@
+{
+  "project_info": {
+    "project_number": "825575309207",
+    "project_id": "rafaqat-tok",
+    "storage_bucket": "rafaqat-tok.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:825575309207:android:b7de6664537dd106754ed2",
+        "android_client_info": {
+          "package_name": "com.aistudio.rafaqattokengine.rteng"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA48cxlfKVy_C62WYAmgafTUJjzpLEl_dg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:825575309207:android:8e900e4aafa93aae754ed2",
+        "android_client_info": {
+          "package_name": "com.rafaqat.tok"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "825575309207-jv2hdpp7th986s5mdl7f8uq0p86a7lhv.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.rafaqat.tok",
+            "certificate_hash": "e74fe57d145a2014dc6c1e3c29b03cbe33c264f9"
+          }
+        },
+        {
+          "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA48cxlfKVy_C62WYAmgafTUJjzpLEl_dg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:825575309207:android:8e900e4aafa93aae754ed2",
+        "android_client_info": {
+          "package_name": "com.vibza.clips"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "825575309207-jv2hdpp7th986s5mdl7f8uq0p86a7lhv.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.vibza.clips",
+            "certificate_hash": "fead07986edb9a64f0544e848215ecba278ee5ff48df92511126f100d55cb203"
+          }
+        },
+        {
+          "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA48cxlfKVy_C62WYAmgafTUJjzpLEl_dg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:825575309207:android:82705f7a858233b5754ed2",
+        "android_client_info": {
+          "package_name": "com.rafaqat.tok.admin"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "825575309207-rd1sf54k0popfk4n858s3rtgho876sar.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.rafaqat.tok.admin",
+            "certificate_hash": "0914a4a1cf39dd65dd8da8912426f0afe1ad5355"
+          }
+        },
+        {
+          "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA48cxlfKVy_C62WYAmgafTUJjzpLEl_dg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "825575309207-keb5j444m2fj5atc3o7fcomeb7a5t43d.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
