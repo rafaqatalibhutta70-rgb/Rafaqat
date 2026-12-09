@@ -32,8 +32,13 @@ jobs:
             if [ -n "$GOOGLE_SERVICES_JSON" ]; then
               printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             else
-              echo "::error::Missing app/google-services.json (excluded by AI Studio GitHub sync). Add it in GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret named GOOGLE_SERVICES_JSON, or upload app/google-services.json directly to the repo."
-              exit 1
+              FOUND_GS=$(ls app/google-services*.json google-services*.json 2>/dev/null | head -n 1 || true)
+              if [ -n "$FOUND_GS" ]; then
+                cp "$FOUND_GS" app/google-services.json
+              else
+                echo "::error::Missing app/google-services.json (excluded by AI Studio GitHub sync). Add it in GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret named GOOGLE_SERVICES_JSON, or upload app/google-services.json directly to the repo."
+                exit 1
+              fi
             fi
           fi
 
