@@ -38,23 +38,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -318,6 +325,7 @@ fun InlineSponsoredAdCard(
                     uiHandler.post {
                         isStartIoLoaded = true
                         isStartIoFailed = false
+                        AdMobManager.recordStartIoBannerSuccess()
                         runCatching { createdBanner?.showBanner() }
                     }
                 }
@@ -391,7 +399,10 @@ fun InlineSponsoredAdCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(if (isAdMobLoaded) Modifier.heightIn(min = 54.dp) else Modifier.height(1.dp).alpha(0.01f)),
+                    .then(
+                        if (isAdMobLoaded) Modifier.heightIn(min = 54.dp)
+                        else Modifier.height(0.dp).clipToBounds()
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 AndroidView(
@@ -399,7 +410,9 @@ fun InlineSponsoredAdCard(
                         (adView.parent as? ViewGroup)?.removeView(adView)
                         adView
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isAdMobLoaded) Modifier else Modifier.requiredHeight(54.dp).alpha(0.01f))
                 )
             }
         }
@@ -408,7 +421,10 @@ fun InlineSponsoredAdCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(if (isStartIoLoaded) Modifier.heightIn(min = 56.dp) else Modifier.height(1.dp).alpha(0.01f)),
+                    .then(
+                        if (isStartIoLoaded) Modifier.heightIn(min = 56.dp)
+                        else Modifier.height(0.dp).clipToBounds()
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 AndroidView(
@@ -416,7 +432,9 @@ fun InlineSponsoredAdCard(
                         (startIoContainer.parent as? ViewGroup)?.removeView(startIoContainer)
                         startIoContainer
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isStartIoLoaded) Modifier else Modifier.requiredHeight(56.dp).alpha(0.01f))
                 )
             }
         }
@@ -755,6 +773,8 @@ fun FeedSponsoredAdPage(
     var loadedStartIoNative by remember(slotIndex, retryKey) {
         mutableStateOf(AdMobManager.consumePreloadedStartIoNative(context))
     }
+    var isAdMobNativeFailed by remember(slotIndex, retryKey) { mutableStateOf(false) }
+    var isStartIoNativeFailed by remember(slotIndex, retryKey) { mutableStateOf(false) }
     var startIoNativeAttempted by remember(slotIndex, retryKey) { mutableStateOf(false) }
     var tryAdMobMrec by remember(slotIndex, retryKey) { mutableStateOf(false) }
     var isAdMobMrecLoaded by remember(slotIndex, retryKey) { mutableStateOf(false) }
@@ -764,7 +784,10 @@ fun FeedSponsoredAdPage(
     var isStartIoMrecLoaded by remember(slotIndex, retryKey) { mutableStateOf(false) }
     var isStartIoMrecFailed by remember(slotIndex, retryKey) { mutableStateOf(false) }
     var loadingTimedOut by remember(slotIndex, retryKey) { mutableStateOf(isRobolectricTest()) }
-    var autoFullscreenTriggered by remember(slotIndex) { mutableStateOf(false) }
+    var autoFullscreenTriggered by remember(slotIndex, retryKey) { mutableStateOf(false) }
+    var isTryingAutoFullscreen by remember(slotIndex, retryKey) { mutableStateOf(false) }
+    var noAdAvailable by remember(slotIndex, retryKey) { mutableStateOf(false) }
+    var wasActiveBefore by remember(slotIndex) { mutableStateOf(false) }
 
     val triggerStartIoNative = remember(slotIndex, retryKey, context, isActivePage) {
         {
@@ -773,7 +796,9 @@ fun FeedSponsoredAdPage(
                 AdMobManager.requestStartIoNative(context, primaryImageSize = 4) { details ->
                     if (details != null) {
                         loadedStartIoNative = details
+                        isStartIoNativeFailed = false
                     } else {
+                        isStartIoNativeFailed = true
                         tryAdMobMrec = true
                         tryStartIoMrec = true
                     }
@@ -802,6 +827,7 @@ fun FeedSponsoredAdPage(
                             activeAdMob?.destroy()
                             activeAdMob = nativeAd
                             loadedAdMobNative = nativeAd
+                            isAdMobNativeFailed = false
                         }
                     }
                     .withNativeAdOptions(nativeOptions)
@@ -809,8 +835,10 @@ fun FeedSponsoredAdPage(
                         override fun onAdFailedToLoad(error: LoadAdError) {
                             if (!disposed) {
                                 loadedAdMobNative = null
+                                isAdMobNativeFailed = true
                                 triggerStartIoNative()
                                 tryAdMobMrec = true
+                                tryStartIoMrec = true
                             }
                         }
                     })
@@ -818,8 +846,10 @@ fun FeedSponsoredAdPage(
                 loader.loadAd(AdRequest.Builder().build())
             } catch (_: Throwable) {
                 loadedAdMobNative = null
+                isAdMobNativeFailed = true
                 triggerStartIoNative()
                 tryAdMobMrec = true
+                tryStartIoMrec = true
             }
         }
         onDispose {
@@ -830,52 +860,80 @@ fun FeedSponsoredAdPage(
         }
     }
 
-    LaunchedEffect(slotIndex, retryKey, adsConfig.isEnabled, loadedAdMobNative, loadedStartIoNative, isActivePage) {
-        if (!adsConfig.isEnabled || isRobolectricTest()) {
-            loadingTimedOut = true
-            return@LaunchedEffect
-        }
-        if (isActivePage && loadedAdMobNative == null && loadedStartIoNative == null) {
-            delay(500L)
-            if (loadedAdMobNative == null && loadedStartIoNative == null) {
-                triggerStartIoNative()
-            }
-            delay(600L)
-            if (loadedAdMobNative == null && loadedStartIoNative == null) {
-                tryAdMobMrec = true
-                tryStartIoMrec = true
-            }
-            delay(1100L)
-            if (loadedAdMobNative == null && loadedStartIoNative == null && !isAdMobMrecLoaded && !isStartIoMrecLoaded) {
-                loadingTimedOut = true
-            }
-        }
-    }
-
     val hasInlineOrCustomAd = loadedAdMobNative != null ||
         loadedStartIoNative != null ||
         isAdMobMrecLoaded ||
         isStartIoMrecLoaded ||
         ad.isVerifiedCustomAd
 
-    LaunchedEffect(isActivePage, loadingTimedOut, hasInlineOrCustomAd, autoFullscreenTriggered, slotIndex) {
-        if (isActivePage && loadingTimedOut && !hasInlineOrCustomAd && !autoFullscreenTriggered) {
-            autoFullscreenTriggered = true
-            val shown = AdMobManager.showFeedAutoAdIfReady(
-                activity = hostActivity
-            ) {
-                latestOnSkip()
+    // Reset expired ad slots automatically if the pager kept this composable alive across swipes
+    LaunchedEffect(isActivePage) {
+        if (isActivePage) {
+            if (wasActiveBefore && !hasInlineOrCustomAd && (loadingTimedOut || noAdAvailable)) {
+                AdMobManager.resetStartIoCooldownsForManualRetry()
+                retryKey++
             }
-            if (!shown) {
-                delay(220L)
-                latestOnSkip()
+            wasActiveBefore = true
+        }
+    }
+
+    LaunchedEffect(slotIndex, retryKey, adsConfig.isEnabled, loadedAdMobNative, loadedStartIoNative, isActivePage) {
+        if (!adsConfig.isEnabled || isRobolectricTest()) {
+            loadingTimedOut = true
+            return@LaunchedEffect
+        }
+        if (isActivePage && loadedAdMobNative == null && loadedStartIoNative == null && !ad.isVerifiedCustomAd) {
+            delay(350L)
+            if (loadedAdMobNative == null && loadedStartIoNative == null) {
+                triggerStartIoNative()
+                tryAdMobMrec = true
+                tryStartIoMrec = true
+            }
+            delay(4_650L)
+            if (loadedAdMobNative == null && loadedStartIoNative == null && !isAdMobMrecLoaded && !isStartIoMrecLoaded) {
+                loadingTimedOut = true
             }
         }
     }
 
-    LaunchedEffect(slotIndex, retryKey, tryStartIoMrec) {
-        if (tryStartIoMrec && !isStartIoSdkReady && !isRobolectricTest()) {
-            repeat(12) {
+    val allInlineFailed = isAdMobNativeFailed && isStartIoNativeFailed && isAdMobMrecFailed && isStartIoMrecFailed
+    LaunchedEffect(isActivePage, allInlineFailed, hasInlineOrCustomAd) {
+        if (isActivePage && allInlineFailed && !hasInlineOrCustomAd && !loadingTimedOut) {
+            loadingTimedOut = true
+        }
+    }
+
+    LaunchedEffect(isActivePage, loadingTimedOut, hasInlineOrCustomAd, autoFullscreenTriggered, slotIndex, retryKey) {
+        if (isActivePage && loadingTimedOut && !hasInlineOrCustomAd && !autoFullscreenTriggered) {
+            autoFullscreenTriggered = true
+            if (!adsConfig.isEnabled || isRobolectricTest()) {
+                delay(180L)
+                latestOnSkip()
+                return@LaunchedEffect
+            }
+            isTryingAutoFullscreen = true
+            AdMobManager.loadAndShowFeedAutoAd(
+                activity = hostActivity,
+                minCooldownMillis = 25_000L,
+                timeoutMillis = 3_800L,
+                onStarted = {
+                    isTryingAutoFullscreen = false
+                },
+                onFinished = { shown ->
+                    isTryingAutoFullscreen = false
+                    if (shown) {
+                        latestOnSkip()
+                    } else {
+                        noAdAvailable = true
+                    }
+                }
+            )
+        }
+    }
+
+    LaunchedEffect(slotIndex, retryKey, tryStartIoMrec, isActivePage) {
+        if ((tryStartIoMrec || isActivePage) && !isStartIoSdkReady && !isRobolectricTest()) {
+            repeat(16) {
                 if (AdMobManager.isStartIoReady()) {
                     isStartIoSdkReady = true
                     return@LaunchedEffect
@@ -961,7 +1019,7 @@ fun FeedSponsoredAdPage(
 
     val startIoMrecWrapper = remember(hostActivity, slotIndex, retryKey, tryStartIoMrec, isStartIoSdkReady) {
         val activity = hostActivity
-        if (!tryStartIoMrec || !isStartIoSdkReady || activity == null || isRobolectricTest() || !AdMobManager.tryAcquireStartIoBannerSlot()) {
+        if (!tryStartIoMrec || !isStartIoSdkReady || activity == null || isRobolectricTest() || !AdMobManager.tryAcquireStartIoMrecSlot()) {
             if (tryStartIoMrec && isStartIoSdkReady) {
                 isStartIoMrecFailed = true
             }
@@ -980,6 +1038,7 @@ fun FeedSponsoredAdPage(
                     uiHandler.post {
                         isStartIoMrecLoaded = true
                         isStartIoMrecFailed = false
+                        AdMobManager.recordStartIoMrecSuccess()
                         runCatching { createdMrec?.showBanner() }
                     }
                 }
@@ -988,7 +1047,7 @@ fun FeedSponsoredAdPage(
                     uiHandler.post {
                         isStartIoMrecLoaded = false
                         isStartIoMrecFailed = true
-                        AdMobManager.recordStartIoBannerFailure()
+                        AdMobManager.recordStartIoMrecFailure()
                     }
                 }
 
@@ -1007,7 +1066,7 @@ fun FeedSponsoredAdPage(
             wrapper
         } catch (_: Throwable) {
             isStartIoMrecFailed = true
-            AdMobManager.recordStartIoBannerFailure()
+            AdMobManager.recordStartIoMrecFailure()
             null
         }
     }
@@ -1040,9 +1099,9 @@ fun FeedSponsoredAdPage(
                 }
             )
     ) {
-        // Single stable host per MREC view: resizes from 1dp hidden loader to 300x250 card without reparenting
+        // Keep MREC views measured at real 300x250 dp even before expansion so AdMob/Start.io never reject on 1dp size
         val showingAnyMrec = showingAdMobMrec || showingStartIoMrec
-        if (!isRobolectricTest() && (showingAnyMrec || (!isAdMobMrecFailed || !isStartIoMrecFailed))) {
+        if (!isRobolectricTest() && (showingAnyMrec || !allMrecFailed)) {
             Box(
                 modifier = if (showingAnyMrec) {
                     Modifier
@@ -1051,8 +1110,8 @@ fun FeedSponsoredAdPage(
                         .padding(horizontal = 18.dp, vertical = 24.dp)
                 } else {
                     Modifier
-                        .size(1.dp)
-                        .alpha(0.01f)
+                        .size(0.dp)
+                        .clipToBounds()
                 },
                 contentAlignment = Alignment.Center
             ) {
@@ -1081,13 +1140,10 @@ fun FeedSponsoredAdPage(
                         border = if (showingAnyMrec) BorderStroke(1.dp, Color(0xFF2A3548)) else null
                     ) {
                         Box(
-                            modifier = if (showingAnyMrec) {
-                                Modifier
-                                    .padding(14.dp)
-                                    .size(width = 300.dp, height = 250.dp)
-                            } else {
-                                Modifier.size(1.dp)
-                            },
+                            modifier = Modifier
+                                .then(if (showingAnyMrec) Modifier.padding(14.dp) else Modifier)
+                                .requiredSize(width = 300.dp, height = 250.dp)
+                                .alpha(if (showingAnyMrec) 1f else 0.01f),
                             contentAlignment = Alignment.Center
                         ) {
                             if (adMobMrecView != null && !isAdMobMrecFailed && !showingStartIoMrec) {
@@ -1331,8 +1387,94 @@ fun FeedSponsoredAdPage(
                     )
                 }
             }
+        } else if (noAdAvailable && !isTryingAutoFullscreen) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Surface(
+                    color = TikTokVipGold.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = "Sponsored",
+                        color = TikTokVipGold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = "Ad is not available right now",
+                    color = AuroraIvory,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Check internet or turn off any ad-blocker / Private DNS, then tap Retry Ad.",
+                    color = TikTokMutedGray,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 17.sp
+                )
+                Spacer(modifier = Modifier.height(20.dp))
+                Button(
+                    onClick = {
+                        AdMobManager.resetStartIoCooldownsForManualRetry()
+                        retryKey++
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AuroraEmerald),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("feed_ad_retry_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        tint = Color.Black,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Retry Ad",
+                        color = Color.Black,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { latestOnSkip() },
+                    border = BorderStroke(1.dp, AuroraBorderSlate),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("feed_ad_next_clip_button")
+                ) {
+                    Text(
+                        text = "Next Clip",
+                        color = AuroraIvory,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        tint = AuroraIvory,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
         } else {
-            // Minimal dark loading indicator while live Native / Video ad auto-plays or skips cleanly
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1346,11 +1488,22 @@ fun FeedSponsoredAdPage(
                 )
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = if (isStillLoading) "Sponsored" else "Next clip...",
+                    text = if (isStillLoading || isTryingAutoFullscreen) "Loading sponsored ad..." else "Sponsored",
                     color = AuroraIvory,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+                Spacer(modifier = Modifier.height(14.dp))
+                TextButton(
+                    onClick = { latestOnSkip() },
+                    modifier = Modifier.testTag("feed_ad_skip_button")
+                ) {
+                    Text(
+                        text = "Skip to Next Clip",
+                        color = TikTokMutedGray,
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
     }
