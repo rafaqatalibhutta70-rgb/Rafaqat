@@ -1,8 +1,6 @@
 package com.rafaqat.tok.ui.friends
 
 import android.content.Intent
-import android.view.LayoutInflater
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,7 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -75,16 +73,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.rafaqat.tok.R
 import com.rafaqat.tok.config.PlayStoreLinkHelper
 import com.rafaqat.tok.data.model.AdsConfig
 import com.rafaqat.tok.data.model.RafaqatUser
 import com.rafaqat.tok.data.model.VideoComment
 import com.rafaqat.tok.data.model.VideoPost
 import com.rafaqat.tok.data.repository.formatCount
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.components.InlineFollowAdCard
 import com.rafaqat.tok.ui.components.InlineSponsoredAdCard
 import com.rafaqat.tok.ui.feed.VideoCommentsBottomSheet
@@ -154,6 +151,7 @@ fun TikTokFriendsScreen(
     var isFirstFrameRendered by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(false) }
     var hasPlaybackError by remember { mutableStateOf(false) }
+    var autoRetriedPostId by remember { mutableStateOf("") }
     var activeCommentsPost by remember { mutableStateOf<VideoPost?>(null) }
     val recordedViewsThisFriends = remember { mutableSetOf<String>() }
     val currentNowMillis by produceState(initialValue = System.currentTimeMillis()) {
@@ -253,22 +251,52 @@ fun TikTokFriendsScreen(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    hasPlaybackError = true
-                    isBuffering = false
+                    val postId = latestActivePlayingPostId.orEmpty()
+                    val cleanUrl = friendsPosts.firstOrNull { it.id == postId }?.videoUrl?.trim()?.let { raw ->
+                        if (raw.startsWith("http://")) raw.replaceFirst("http://", "https://") else raw
+                    }.orEmpty()
+                    if (latestIsScreenActive && postId.isNotBlank() && cleanUrl.isNotBlank() && autoRetriedPostId != postId) {
+                        autoRetriedPostId = postId
+                        hasPlaybackError = false
+                        isBuffering = true
+                        val retried = runCatching {
+                            created?.stop()
+                            created?.setMediaItem(MediaItem.fromUri(cleanUrl))
+                            created?.prepare()
+                            created?.playWhenReady = !latestIsUserPaused
+                        }.isSuccess
+                        if (!retried) {
+                            hasPlaybackError = true
+                            isBuffering = false
+                        }
+                    } else {
+                        hasPlaybackError = true
+                        isBuffering = false
+                    }
                 }
             }
             created?.addListener(playerListener)
 
             val lifecycleObserver = LifecycleEventObserver { _, event ->
                 when (event) {
-                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    Lifecycle.Event.ON_PAUSE -> {
                         try {
                             created?.pause()
+                        } catch (_: Exception) {}
+                    }
+                    Lifecycle.Event.ON_STOP -> {
+                        try {
+                            created?.playWhenReady = false
+                            created?.stop()
                         } catch (_: Exception) {}
                     }
                     Lifecycle.Event.ON_RESUME -> {
                         if (latestIsScreenActive && latestActivePlayingPostId != null && !latestIsUserPaused && !latestHasPlaybackError) {
                             try {
+                                if (created?.playbackState == Player.STATE_IDLE) {
+                                    created.prepare()
+                                }
+                                created?.playWhenReady = true
                                 created?.play()
                             } catch (_: Exception) {}
                         }
@@ -371,12 +399,15 @@ fun TikTokFriendsScreen(
                 val interval = adsConfig.optionAdInterval.coerceAtLeast(1)
                 val list = mutableListOf<FriendFeedEntry>()
                 var adSlot = 0
-                friendsPosts.distinctBy { it.id }.forEachIndexed { idx, post ->
-                    list.add(FriendFeedEntry.Post(post))
-                    if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
-                        list.add(FriendFeedEntry.AdSlot(adSlot++))
+                friendsPosts
+                    .filter { it.id.isNotBlank() }
+                    .distinctBy { it.id }
+                    .forEachIndexed { idx, post ->
+                        list.add(FriendFeedEntry.Post(post))
+                        if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
+                            list.add(FriendFeedEntry.AdSlot(adSlot++))
+                        }
                     }
-                }
                 list
             }
 
@@ -467,19 +498,22 @@ fun TikTokFriendsScreen(
                             val interval = adsConfig.followAdInterval.coerceAtLeast(1)
                             val list = mutableListOf<FollowStripEntry>()
                             var adSlot = 0
-                            suggestedUsers.distinctBy { it.uid }.forEachIndexed { idx, creator ->
-                                list.add(FollowStripEntry.Creator(creator))
-                                if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
-                                    list.add(FollowStripEntry.AdSlot(adSlot++))
+                            suggestedUsers
+                                .filter { it.uid.isNotBlank() }
+                                .distinctBy { it.uid }
+                                .forEachIndexed { idx, creator ->
+                                    list.add(FollowStripEntry.Creator(creator))
+                                    if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
+                                        list.add(FollowStripEntry.AdSlot(adSlot++))
+                                    }
                                 }
-                            }
                             list
                         }
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(followEntries, key = { it.entryKey }) { entry ->
+                            itemsIndexed(followEntries, key = { idx, entry -> "${idx}_${entry.entryKey}" }) { _, entry ->
                                 when (entry) {
                                     is FollowStripEntry.AdSlot -> {
                                         InlineFollowAdCard(
@@ -629,7 +663,7 @@ fun TikTokFriendsScreen(
                         }
                     }
                 } else {
-                    items(friendFeedEntries, key = { it.entryKey }) { entry ->
+                    itemsIndexed(friendFeedEntries, key = { idx, entry -> "${idx}_${entry.entryKey}" }) { _, entry ->
                         when (entry) {
                             is FriendFeedEntry.AdSlot -> {
                                 InlineSponsoredAdCard(
@@ -691,7 +725,7 @@ fun TikTokFriendsScreen(
                                         if (post.allowComments) {
                                             activeCommentsPost = post
                                         } else {
-                                            Toast.makeText(context, "Comments are turned off for this video", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Comments are turned off for this video")
                                         }
                                     }
                                 )
@@ -808,18 +842,19 @@ private fun FriendPostCard(
                 if (isActivePlayer && !hasPlaybackError && sharedExoPlayer != null) {
                     AndroidView(
                         factory = { ctx ->
-                            (LayoutInflater.from(ctx).inflate(R.layout.tiktok_player_view, null, false) as PlayerView).apply {
+                            AppSafety.createSafePlayerView(ctx).apply {
                                 player = sharedExoPlayer
-                                keepScreenOn = true
                             }
                         },
                         update = { playerView ->
-                            if (playerView.player !== sharedExoPlayer) {
-                                playerView.player = sharedExoPlayer
+                            runCatching {
+                                if (playerView.player !== sharedExoPlayer) {
+                                    playerView.player = sharedExoPlayer
+                                }
                             }
                         },
                         onRelease = { playerView ->
-                            playerView.player = null
+                            runCatching { playerView.player = null }
                         },
                         modifier = Modifier.fillMaxSize()
                     )
@@ -905,23 +940,21 @@ private fun FriendPostCard(
 
                 IconButton(
                     onClick = {
-                        try {
-                            val sendIntent = Intent().apply {
-                                action = Intent.ACTION_SEND
-                                putExtra(
-                                    Intent.EXTRA_TEXT,
-                                    "Watch @${post.username.ifBlank { "creator" }}'s clip on Vibza: ${post.caption}\n${PlayStoreLinkHelper.buildPlayStoreClipShareUrl(post.id)}"
-                                )
-                                type = "text/plain"
-                            }
-                            context.startActivity(
-                                Intent.createChooser(sendIntent, "Share Video").apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
+                        val sendIntent = Intent().apply {
+                            action = Intent.ACTION_SEND
+                            putExtra(
+                                Intent.EXTRA_TEXT,
+                                "Watch @${post.username.ifBlank { "creator" }}'s clip on Vibza: ${post.caption}\n${PlayStoreLinkHelper.buildPlayStoreClipShareUrl(post.id)}"
                             )
-                        } catch (_: Exception) {
-                            Toast.makeText(context, "Unable to open share dialog.", Toast.LENGTH_SHORT).show()
+                            type = "text/plain"
                         }
+                        AppSafety.safeStartActivity(
+                            context,
+                            Intent.createChooser(sendIntent, "Share Video").apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            },
+                            "Unable to open share dialog."
+                        )
                     }
                 ) {
                     Icon(

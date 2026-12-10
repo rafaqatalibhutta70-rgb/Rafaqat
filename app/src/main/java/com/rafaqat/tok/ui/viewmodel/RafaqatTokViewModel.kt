@@ -26,6 +26,9 @@ import com.rafaqat.tok.data.model.VideoTemplate
 import com.rafaqat.tok.data.model.WithdrawRequestItem
 import com.rafaqat.tok.data.repository.RafaqatRepository
 import com.rafaqat.tok.data.repository.SavedAccountsStore
+import com.rafaqat.tok.safety.AppSafety
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,15 +47,33 @@ import kotlin.coroutines.cancellation.CancellationException
 
 class RafaqatTokViewModel @JvmOverloads constructor(
     val repository: RafaqatRepository = RafaqatRepository(),
-    private val initialUserIdProvider: () -> String = { FirebaseAuth.getInstance().currentUser?.uid ?: "" }
+    private val initialUserIdProvider: () -> String = { AppSafety.safeAuth()?.currentUser?.uid ?: "" }
 ) : ViewModel() {
 
-    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+    private val auth: FirebaseAuth? = AppSafety.safeAuth()
+
+    private fun safeLaunch(
+        onError: ((Throwable) -> Unit)? = null,
+        block: suspend CoroutineScope.() -> Unit
+    ) {
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            runCatching { onError?.invoke(throwable) }
+        }
+        viewModelScope.launch(handler) {
+            try {
+                block()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                runCatching { onError?.invoke(t) }
+            }
+        }
+    }
 
     private val _currentUserId = MutableStateFlow(
         try {
             initialUserIdProvider().trim()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             ""
         }
     )
@@ -116,13 +137,13 @@ class RafaqatTokViewModel @JvmOverloads constructor(
     }
 
     init {
-        auth.addAuthStateListener(authStateListener)
+        runCatching { auth?.addAuthStateListener(authStateListener) }
         viewModelScope.launch {
             try {
                 remoteConfig.collect { RemoteConfigGate.current = it }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
         viewModelScope.launch {
             try {
@@ -135,7 +156,7 @@ class RafaqatTokViewModel @JvmOverloads constructor(
                     }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
         viewModelScope.launch {
             try {
@@ -147,14 +168,12 @@ class RafaqatTokViewModel @JvmOverloads constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
     override fun onCleared() {
-        try {
-            auth.removeAuthStateListener(authStateListener)
-        } catch (_: Exception) {}
+        runCatching { auth?.removeAuthStateListener(authStateListener) }
         super.onCleared()
     }
 
@@ -802,7 +821,13 @@ class RafaqatTokViewModel @JvmOverloads constructor(
     }
 
     fun deleteOwnAccount(context: Context? = null, onResult: (Result<Unit>) -> Unit = {}) {
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not delete account."
+                showBanner(msg)
+                onResult(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val result = repository.deleteOwnAccount(context)
             result.onSuccess {
                 showBanner("Your Vibza account and data have been deleted.")
@@ -947,35 +972,43 @@ class RafaqatTokViewModel @JvmOverloads constructor(
         _uploadProgress.value = 1
         onStarted()
 
-        viewModelScope.launch {
-            val result = repository.uploadVideoToCloudinaryAndFirestore(
-                context = context,
-                videoUri = videoUri,
-                caption = caption,
-                sound = sound,
-                isPrivate = isPrivate,
-                allowComments = allowComments,
-                privacy = privacy,
-                thumbnailUri = thumbnailUri,
-                saveToDevice = saveToDevice,
-                onProgress = { pct ->
-                    _uploadProgress.value = pct
-                }
-            )
-            _uploadProgress.value = null
-            result.onSuccess { outcome ->
-                val msg = when {
-                    outcome.coinsEarned > 0L ->
-                        "Video posted! +${outcome.coinsEarned} Coins earned (${outcome.dailyUploadCount}/3 today)"
-                    outcome.dailyRewardCapReached ->
-                        "Video posted! Daily 3/3 coin limit (150 Coins) already complete today."
-                    outcome.skippedNonPublic ->
-                        "Video posted! Set audience to Everyone to earn 50 upload Coins."
-                    else -> "Clip posted to Vibza successfully!"
-                }
-                showBanner(msg)
-            }.onFailure { err ->
+        safeLaunch(
+            onError = { err ->
+                _uploadProgress.value = null
                 showBanner("Upload failed: ${err.message ?: "Network error"}")
+            }
+        ) {
+            try {
+                val result = repository.uploadVideoToCloudinaryAndFirestore(
+                    context = context,
+                    videoUri = videoUri,
+                    caption = caption,
+                    sound = sound,
+                    isPrivate = isPrivate,
+                    allowComments = allowComments,
+                    privacy = privacy,
+                    thumbnailUri = thumbnailUri,
+                    saveToDevice = saveToDevice,
+                    onProgress = { pct ->
+                        _uploadProgress.value = pct
+                    }
+                )
+                result.onSuccess { outcome ->
+                    val msg = when {
+                        outcome.coinsEarned > 0L ->
+                            "Video posted! +${outcome.coinsEarned} Coins earned (${outcome.dailyUploadCount}/3 today)"
+                        outcome.dailyRewardCapReached ->
+                            "Video posted! Daily 3/3 coin limit (150 Coins) already complete today."
+                        outcome.skippedNonPublic ->
+                            "Video posted! Set audience to Everyone to earn 50 upload Coins."
+                        else -> "Clip posted to Vibza successfully!"
+                    }
+                    showBanner(msg)
+                }.onFailure { err ->
+                    showBanner("Upload failed: ${err.message ?: "Network error"}")
+                }
+            } finally {
+                _uploadProgress.value = null
             }
         }
     }
@@ -1086,11 +1119,19 @@ class RafaqatTokViewModel @JvmOverloads constructor(
 
     fun sendDirectMessage(targetUid: String, text: String, onResult: (Result<String>) -> Unit = {}) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google to send messages.")
+            val err = Exception("Please sign in with Google to send messages.")
+            showBanner(err.message ?: "")
+            onResult(Result.failure(err))
             return
         }
         val isMutualFriend = followingUserIds.value.contains(targetUid) && followerUserIds.value.contains(targetUid)
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not send message"
+                showBanner(msg)
+                onResult(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.sendDirectMessage(
                 targetUid = targetUid,
                 text = text,
@@ -1106,14 +1147,22 @@ class RafaqatTokViewModel @JvmOverloads constructor(
 
     fun activateProfileBooster(onComplete: (Result<Long>) -> Unit = {}) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google first.")
+            val err = Exception("Please sign in with Google first.")
+            showBanner(err.message ?: "")
+            onComplete(Result.failure(err))
             return
         }
         val user = currentUserProfile.value
         val publicVideos = userVideos.value.filter { !it.isPrivate }
         val totalViews = publicVideos.sumOf { it.viewsCount }
         val totalLikes = maxOf(user.totalLikes, publicVideos.sumOf { it.likesCount })
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not activate booster"
+                showBanner(msg)
+                onComplete(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.activateProfileBooster(
                 totalViews = totalViews,
                 totalLikes = totalLikes,
@@ -1130,10 +1179,18 @@ class RafaqatTokViewModel @JvmOverloads constructor(
 
     fun claimRewardedAdBonus(onComplete: (Result<Long>) -> Unit = {}) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google first.")
+            val err = Exception("Please sign in with Google first.")
+            showBanner(err.message ?: "")
+            onComplete(Result.failure(err))
             return
         }
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not credit ad reward."
+                showBanner(msg)
+                onComplete(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.claimRewardedAdCoins(com.rafaqat.tok.config.AdMobConfig.REWARDED_AD_COINS_BONUS)
             res.onSuccess {
                 showBanner("Reward earned: +${com.rafaqat.tok.config.AdMobConfig.REWARDED_AD_COINS_BONUS} Studio Credits!")
@@ -1146,10 +1203,18 @@ class RafaqatTokViewModel @JvmOverloads constructor(
 
     fun applyForMonetization(onComplete: (Result<Unit>) -> Unit = {}) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google first.")
+            val err = Exception("Please sign in with Google first.")
+            showBanner(err.message ?: "")
+            onComplete(Result.failure(err))
             return
         }
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not submit monetization application"
+                showBanner(msg)
+                onComplete(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.applyForMonetization()
             res.onSuccess {
                 showBanner("Monetization application submitted for Admin review!")
@@ -1168,10 +1233,18 @@ class RafaqatTokViewModel @JvmOverloads constructor(
         onComplete: (Result<Unit>) -> Unit = {}
     ) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google first.")
+            val err = Exception("Please sign in with Google first.")
+            showBanner(err.message ?: "")
+            onComplete(Result.failure(err))
             return
         }
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Withdrawal failed"
+                showBanner(msg)
+                onComplete(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.submitMonetizationWithdraw(
                 amountPkr = amountPkr,
                 method = method,
@@ -1193,11 +1266,19 @@ class RafaqatTokViewModel @JvmOverloads constructor(
         onComplete: (Result<String>) -> Unit = {}
     ) {
         if (!_isUserLoggedIn.value) {
-            showBanner("Please sign in with Google first.")
+            val err = Exception("Please sign in with Google first.")
+            showBanner(err.message ?: "")
+            onComplete(Result.failure(err))
             return
         }
         val deviceId = SavedAccountsStore.getOrCreateInstallDeviceId(context)
-        viewModelScope.launch {
+        safeLaunch(
+            onError = { err ->
+                val msg = err.message ?: "Could not claim invite code."
+                showBanner(msg)
+                onComplete(Result.failure(Exception(msg, err)))
+            }
+        ) {
             val res = repository.claimInviteCode(rawCode, deviceId)
             res.onSuccess { inviterUsername ->
                 SavedAccountsStore.clearPendingInviteCode(context)

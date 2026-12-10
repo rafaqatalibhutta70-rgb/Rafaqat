@@ -88,7 +88,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
-import com.google.firebase.firestore.FirebaseFirestore
 import com.rafaqat.tok.BuildConfig
 import com.rafaqat.tok.config.AdMobConfig
 import com.rafaqat.tok.config.AppUpdateChecker
@@ -98,6 +97,7 @@ import com.rafaqat.tok.data.model.AdsConfig
 import com.rafaqat.tok.data.model.RafaqatUser
 import com.rafaqat.tok.data.model.RemoteAppConfig
 import com.rafaqat.tok.data.model.UserPrivacySettings
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.feed.VideoPlayerSupport
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
 import com.rafaqat.tok.ui.theme.AuroraCardSurface
@@ -113,7 +113,9 @@ import com.rafaqat.tok.ui.theme.TikTokElevatedSurface
 import com.rafaqat.tok.ui.theme.TikTokMutedGray
 import com.rafaqat.tok.ui.theme.TikTokRed
 import com.rafaqat.tok.ui.theme.TikTokWhite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -146,7 +148,7 @@ fun SettingsAndPrivacySheet(
 
     LaunchedEffect(Unit) {
         val bytes = withContext(Dispatchers.IO) {
-            VideoPlayerSupport.calculateCacheSizeBytes(context)
+            runCatching { VideoPlayerSupport.calculateCacheSizeBytes(context) }.getOrDefault(0L)
         }
         cacheSizeBytes = bytes
     }
@@ -159,6 +161,19 @@ fun SettingsAndPrivacySheet(
     var isDeletingAccount by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var settingsUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+
+    LaunchedEffect(isDeletingAccount) {
+        if (isDeletingAccount) {
+            delay(25_000L)
+            isDeletingAccount = false
+        }
+    }
+    LaunchedEffect(isCheckingUpdate) {
+        if (isCheckingUpdate) {
+            delay(20_000L)
+            isCheckingUpdate = false
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -272,7 +287,7 @@ fun SettingsAndPrivacySheet(
                             Surface(
                                 onClick = {
                                     onSyncCloud()
-                                    Toast.makeText(context, "Syncing account...", Toast.LENGTH_SHORT).show()
+                                    AppSafety.safeToast(context, "Syncing account...")
                                 },
                                 shape = RoundedCornerShape(10.dp),
                                 color = AuroraEmerald.copy(alpha = 0.16f),
@@ -514,15 +529,17 @@ fun SettingsAndPrivacySheet(
                             tint = TikTokCyan,
                             onClick = {
                                 coroutineScope.launch {
-                                    val remaining = withContext(Dispatchers.IO) {
-                                        VideoPlayerSupport.clearAppCaches(context)
+                                    try {
+                                        val remaining = withContext(Dispatchers.IO) {
+                                            VideoPlayerSupport.clearAppCaches(context)
+                                        }
+                                        cacheSizeBytes = remaining
+                                        AppSafety.safeToast(context, "Cache cleared!")
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (_: Throwable) {
+                                        AppSafety.safeToast(context, "Could not clear cache.")
                                     }
-                                    cacheSizeBytes = remaining
-                                    Toast.makeText(
-                                        context,
-                                        "Cache cleared!",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
                                 }
                             }
                         )
@@ -569,13 +586,11 @@ fun SettingsAndPrivacySheet(
                                 tint = TikTokCyan,
                                 testTag = "settings_contact_support_item",
                                 onClick = {
-                                    try {
-                                        val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                            data = Uri.parse("mailto:${AdMobConfig.SUPPORT_EMAIL}")
-                                            putExtra(Intent.EXTRA_SUBJECT, "Vibza Support Request")
-                                        }
-                                        context.startActivity(intent)
-                                    } catch (_: Exception) {
+                                    val intent = Intent(Intent.ACTION_SENDTO).apply {
+                                        data = Uri.parse("mailto:${AdMobConfig.SUPPORT_EMAIL}")
+                                        putExtra(Intent.EXTRA_SUBJECT, "Vibza Support Request")
+                                    }
+                                    if (!AppSafety.safeStartActivity(context, intent)) {
                                         legalDialogContent = "Contact Support" to "Email us anytime at: ${AdMobConfig.SUPPORT_EMAIL}"
                                     }
                                 }
@@ -591,17 +606,23 @@ fun SettingsAndPrivacySheet(
                                     if (!isCheckingUpdate) {
                                         isCheckingUpdate = true
                                         coroutineScope.launch {
-                                            val found = AppUpdateChecker.checkFromRemoteConfig(remoteConfig)
-                                                ?: AppUpdateChecker.checkLiveStoreUpdate()
-                                            isCheckingUpdate = false
-                                            if (found != null) {
-                                                settingsUpdateInfo = found
-                                            } else {
-                                                Toast.makeText(
-                                                    context,
-                                                    "You are on the latest version (v${BuildConfig.VERSION_NAME}).",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
+                                            try {
+                                                val found = AppUpdateChecker.checkFromRemoteConfig(remoteConfig)
+                                                    ?: AppUpdateChecker.checkLiveStoreUpdate()
+                                                if (found != null) {
+                                                    settingsUpdateInfo = found
+                                                } else {
+                                                    AppSafety.safeToast(
+                                                        context,
+                                                        "You are on the latest version (v${BuildConfig.VERSION_NAME})."
+                                                    )
+                                                }
+                                            } catch (c: CancellationException) {
+                                                throw c
+                                            } catch (_: Throwable) {
+                                                AppSafety.safeToast(context, "Could not check updates right now.")
+                                            } finally {
+                                                isCheckingUpdate = false
                                             }
                                         }
                                     }
@@ -741,11 +762,11 @@ fun SettingsAndPrivacySheet(
                                 onDismiss()
                             }.onFailure { err ->
                                 showDeleteAccountDialog = false
-                                Toast.makeText(
+                                AppSafety.safeToast(
                                     context,
                                     err.message ?: "Could not delete account.",
                                     Toast.LENGTH_LONG
-                                ).show()
+                                )
                             }
                         }
                     },
@@ -790,17 +811,11 @@ fun SettingsAndPrivacySheet(
                 {
                     TextButton(
                         onClick = {
-                            try {
-                                val intent = Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse("https://write.as/ss1vnuwzelbw6")
-                                ).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {
-                                Toast.makeText(context, "Could not open Privacy Policy link.", Toast.LENGTH_SHORT).show()
-                            }
+                            AppSafety.safeOpenUrl(
+                                context,
+                                "https://write.as/ss1vnuwzelbw6",
+                                "Could not open Privacy Policy link."
+                            )
                         }
                     ) {
                         Text("Read Online", color = TikTokCyan, fontWeight = FontWeight.Bold)
@@ -1078,6 +1093,7 @@ private fun BlockedAccountsDialog(
     onUnblock: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     var blockedUsersList by remember { mutableStateOf<List<Triple<String, String, String>>>(emptyList()) }
     var isLoading by remember { mutableStateOf(blockedUids.isNotEmpty()) }
     var unblockingUids by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1091,27 +1107,39 @@ private fun BlockedAccountsDialog(
         }
         isLoading = true
         unblockingUids = unblockingUids.intersect(blockedUids.toSet())
-        val fetched = mutableListOf<Triple<String, String, String>>()
-        for (uid in blockedUids) {
-            try {
-                val snap = FirebaseFirestore.getInstance()
-                    .collection(RafaqatTokConfig.COLLECTION_USERS)
-                    .document(uid)
-                    .get()
-                    .await()
-                if (snap.exists()) {
-                    val name = snap.getString("displayName") ?: snap.getString("name") ?: "User"
-                    val uname = snap.getString("username") ?: uid.take(6)
-                    fetched.add(Triple(uid, name, uname))
-                } else {
-                    fetched.add(Triple(uid, "Blocked User", uid.take(8)))
+        try {
+            val db = AppSafety.safeFirestore(context)
+            if (db == null) {
+                blockedUsersList = blockedUids.map { uid ->
+                    Triple(uid, "Blocked Account", uid.take(8))
                 }
-            } catch (_: Exception) {
-                fetched.add(Triple(uid, "Blocked Account", uid.take(8)))
+            } else {
+                val fetched = mutableListOf<Triple<String, String, String>>()
+                for (uid in blockedUids.filter { it.isNotBlank() }) {
+                    try {
+                        val snap = db
+                            .collection(RafaqatTokConfig.COLLECTION_USERS)
+                            .document(uid)
+                            .get()
+                            .await()
+                        if (snap.exists()) {
+                            val name = snap.getString("displayName") ?: snap.getString("name") ?: "User"
+                            val uname = snap.getString("username") ?: uid.take(6)
+                            fetched.add(Triple(uid, name, uname))
+                        } else {
+                            fetched.add(Triple(uid, "Blocked User", uid.take(8)))
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        fetched.add(Triple(uid, "Blocked Account", uid.take(8)))
+                    }
+                }
+                blockedUsersList = fetched
             }
+        } finally {
+            isLoading = false
         }
-        blockedUsersList = fetched
-        isLoading = false
     }
 
     Dialog(onDismissRequest = onDismiss) {

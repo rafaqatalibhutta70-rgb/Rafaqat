@@ -4,13 +4,13 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.ViewGroup
 import android.widget.Toast
+import com.rafaqat.tok.safety.AppSafety
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -101,30 +101,19 @@ internal fun buildAppSettingsIntent(packageName: String, fromActivity: Boolean):
 
 private fun openAppPermissionSettings(context: Context) {
     val activity = context.findCameraActivity()
-    try {
-        val intent = buildAppSettingsIntent(context.packageName, activity != null)
-        (activity ?: context).startActivity(intent)
-    } catch (_: Throwable) {
-        try {
-            val fallback = Intent(Settings.ACTION_SETTINGS).apply {
-                if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            (activity ?: context).startActivity(fallback)
-        } catch (_: Throwable) {
-            Toast.makeText(
-                context,
-                "Open Phone Settings -> Apps -> Vibza -> Permissions to allow Camera & Mic.",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
+    val intent = buildAppSettingsIntent(context.packageName, activity != null)
+    if (AppSafety.safeStartActivity(context, intent)) return
+
+    val fallback = Intent(Settings.ACTION_SETTINGS)
+    AppSafety.safeStartActivity(
+        context,
+        fallback,
+        failureToast = "Open Phone Settings -> Apps -> Vibza -> Permissions to allow Camera & Mic."
+    )
 }
 
-private tailrec fun Context.findCameraActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findCameraActivity()
-    else -> null
-}
+private fun Context.findCameraActivity(): Activity? =
+    AppSafety.findActivity(this)?.takeIf { AppSafety.isActivityAlive(it) }
 
 /**
  * Clean, real CameraX Viewfinder & MP4 VideoRecorder Composable.
@@ -146,7 +135,9 @@ fun CameraXViewfinder(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val permPrefs = remember(context) {
-        context.applicationContext.getSharedPreferences(PERM_PREFS_NAME, Context.MODE_PRIVATE)
+        runCatching {
+            context.applicationContext.getSharedPreferences(PERM_PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull()
     }
 
     var hasCameraPermission by remember {
@@ -166,10 +157,10 @@ fun CameraXViewfinder(
         )
     }
     var cameraRequestedOnce by remember {
-        mutableStateOf(permPrefs.getBoolean(KEY_CAMERA_REQUESTED_ONCE, false))
+        mutableStateOf(runCatching { permPrefs?.getBoolean(KEY_CAMERA_REQUESTED_ONCE, false) }.getOrNull() == true)
     }
     var audioRequestedOnce by remember {
-        mutableStateOf(permPrefs.getBoolean(KEY_AUDIO_REQUESTED_ONCE, false))
+        mutableStateOf(runCatching { permPrefs?.getBoolean(KEY_AUDIO_REQUESTED_ONCE, false) }.getOrNull() == true)
     }
 
     val refreshPermissionStates = remember(context) {
@@ -200,10 +191,12 @@ fun CameraXViewfinder(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        permPrefs.edit()
-            .putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
-            .putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
-            .apply()
+        runCatching {
+            permPrefs?.edit()
+                ?.putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
+                ?.putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
+                ?.apply()
+        }
         cameraRequestedOnce = true
         audioRequestedOnce = true
         hasCameraPermission = permissions[Manifest.permission.CAMERA] == true ||
@@ -215,7 +208,9 @@ fun CameraXViewfinder(
     val audioOnlyLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        permPrefs.edit().putBoolean(KEY_AUDIO_REQUESTED_ONCE, true).apply()
+        runCatching {
+            permPrefs?.edit()?.putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)?.apply()
+        }
         audioRequestedOnce = true
         hasAudioPermission = granted ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -237,10 +232,12 @@ fun CameraXViewfinder(
         refreshPermissionStates()
         if (!hasCameraPermission && !isCameraPermanentlyDenied) {
             try {
-                permPrefs.edit()
-                    .putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
-                    .putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
-                    .apply()
+                runCatching {
+                    permPrefs?.edit()
+                        ?.putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
+                        ?.putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
+                        ?.apply()
+                }
                 cameraRequestedOnce = true
                 audioRequestedOnce = true
                 permissionLauncher.launch(
@@ -272,8 +269,10 @@ fun CameraXViewfinder(
         if (!hasCameraPermission) {
             cameraInstance = null
             videoCaptureInstance = null
+            cameraBindingFailed = false
             return@LaunchedEffect
         }
+        cameraBindingFailed = false
 
         try {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -362,7 +361,9 @@ fun CameraXViewfinder(
             }
 
             try {
-                val outFile = File(context.cacheDir, "camera_capture_${System.currentTimeMillis()}.mp4")
+                val outFile = File(context.cacheDir, "camera_capture_${System.currentTimeMillis()}.mp4").apply {
+                    runCatching { parentFile?.mkdirs() }
+                }
                 val outputOptions = FileOutputOptions.Builder(outFile).build()
                 var pending = vc.output.prepareRecording(context, outputOptions)
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -466,7 +467,7 @@ fun CameraXViewfinder(
                             openAppPermissionSettings(context)
                         } else {
                             try {
-                                permPrefs.edit().putBoolean(KEY_AUDIO_REQUESTED_ONCE, true).apply()
+                                runCatching { permPrefs?.edit()?.putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)?.apply() }
                                 audioRequestedOnce = true
                                 audioOnlyLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             } catch (_: Throwable) {
@@ -543,10 +544,12 @@ fun CameraXViewfinder(
                                 openAppPermissionSettings(context)
                             } else {
                                 try {
-                                    permPrefs.edit()
-                                        .putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
-                                        .putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
-                                        .apply()
+                                    runCatching {
+                                        permPrefs?.edit()
+                                            ?.putBoolean(KEY_CAMERA_REQUESTED_ONCE, true)
+                                            ?.putBoolean(KEY_AUDIO_REQUESTED_ONCE, true)
+                                            ?.apply()
+                                    }
                                     cameraRequestedOnce = true
                                     audioRequestedOnce = true
                                     permissionLauncher.launch(

@@ -25,8 +25,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -267,12 +267,15 @@ fun TikTokSearchSheet(
                         val interval = adsConfig.optionAdInterval.coerceAtLeast(1)
                         val list = mutableListOf<SearchVideoGridEntry>()
                         var adSlot = 0
-                        filteredVideos.distinctBy { it.id }.forEachIndexed { idx, video ->
-                            list.add(SearchVideoGridEntry.Video(video))
-                            if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
-                                list.add(SearchVideoGridEntry.AdSlot(adSlot++))
+                        filteredVideos
+                            .filter { it.id.isNotBlank() }
+                            .distinctBy { it.id }
+                            .forEachIndexed { idx, video ->
+                                list.add(SearchVideoGridEntry.Video(video))
+                                if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
+                                    list.add(SearchVideoGridEntry.AdSlot(adSlot++))
+                                }
                             }
-                        }
                         list
                     }
                     LazyVerticalGrid(
@@ -282,13 +285,13 @@ fun TikTokSearchSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = videoGridEntries,
-                            key = { it.entryKey },
-                            span = { entry ->
+                            key = { idx, entry -> "${idx}_${entry.entryKey}" },
+                            span = { _, entry ->
                                 GridItemSpan(if (entry is SearchVideoGridEntry.AdSlot) maxLineSpan else 1)
                             }
-                        ) { entry ->
+                        ) { _, entry ->
                             when (entry) {
                                 is SearchVideoGridEntry.AdSlot -> {
                                     InlineSponsoredAdCard(
@@ -397,12 +400,15 @@ fun TikTokSearchSheet(
                         val interval = adsConfig.optionAdInterval.coerceAtLeast(1)
                         val list = mutableListOf<SearchCreatorEntry>()
                         var adSlot = 0
-                        filteredUsers.distinctBy { it.uid }.forEachIndexed { idx, user ->
-                            list.add(SearchCreatorEntry.Creator(user))
-                            if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
-                                list.add(SearchCreatorEntry.AdSlot(adSlot++))
+                        filteredUsers
+                            .filter { it.uid.isNotBlank() }
+                            .distinctBy { it.uid }
+                            .forEachIndexed { idx, user ->
+                                list.add(SearchCreatorEntry.Creator(user))
+                                if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
+                                    list.add(SearchCreatorEntry.AdSlot(adSlot++))
+                                }
                             }
-                        }
                         list
                     }
                     LazyColumn(
@@ -410,10 +416,10 @@ fun TikTokSearchSheet(
                         contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = creatorEntries,
-                            key = { it.entryKey }
-                        ) { entry ->
+                            key = { idx, entry -> "${idx}_${entry.entryKey}" }
+                        ) { _, entry ->
                             when (entry) {
                                 is SearchCreatorEntry.AdSlot -> {
                                     InlineSponsoredAdCard(

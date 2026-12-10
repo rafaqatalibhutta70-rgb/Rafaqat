@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import com.rafaqat.tok.data.model.SoundTrack
 import com.rafaqat.tok.data.repository.DraftsStore
 import com.rafaqat.tok.data.repository.PickerMediaCopyHelper
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
 import com.rafaqat.tok.ui.theme.AuroraCardSurface
 import com.rafaqat.tok.ui.theme.AuroraEmerald
@@ -87,6 +88,7 @@ import com.rafaqat.tok.ui.theme.TikTokElevatedSurface
 import com.rafaqat.tok.ui.theme.TikTokMutedGray
 import com.rafaqat.tok.ui.theme.TikTokRed
 import com.rafaqat.tok.ui.theme.TikTokWhite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -142,7 +144,14 @@ fun TikTokCreateStudioScreen(
     var coverThumbnailUri by remember { mutableStateOf<Uri?>(null) }
     var draftCaptionOverride by remember { mutableStateOf("") }
     var savedDrafts by remember(currentUserId) {
-        mutableStateOf(DraftsStore.getDrafts(context, currentUserId))
+        mutableStateOf(runCatching { DraftsStore.getDrafts(context, currentUserId) }.getOrDefault(emptyList()))
+    }
+
+    LaunchedEffect(isPreparingMedia) {
+        if (isPreparingMedia) {
+            delay(45_000L)
+            isPreparingMedia = false
+        }
     }
 
     val galleryVideoPickerLauncher = rememberLauncherForActivityResult(
@@ -151,19 +160,30 @@ fun TikTokCreateStudioScreen(
         if (uri != null && !isPreparingMedia) {
             isPreparingMedia = true
             coroutineScope.launch {
-                val copied = PickerMediaCopyHelper.copyVideoUriToAppFile(context, uri)
-                isPreparingMedia = false
-                copied.onSuccess { localUri ->
-                    activeVideoUri = localUri
-                    coverThumbnailUri = null
-                    draftCaptionOverride = ""
-                    currentStage = 2
-                }.onFailure { err ->
-                    Toast.makeText(
+                try {
+                    val copied = PickerMediaCopyHelper.copyVideoUriToAppFile(context, uri)
+                    copied.onSuccess { localUri ->
+                        activeVideoUri = localUri
+                        coverThumbnailUri = null
+                        draftCaptionOverride = ""
+                        currentStage = 2
+                    }.onFailure { err ->
+                        AppSafety.safeToast(
+                            context,
+                            err.message ?: "Could not load selected video.",
+                            Toast.LENGTH_LONG
+                        )
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    AppSafety.safeToast(
                         context,
-                        err.message ?: "Could not load selected video.",
+                        t.message ?: "Could not load selected video.",
                         Toast.LENGTH_LONG
-                    ).show()
+                    )
+                } finally {
+                    isPreparingMedia = false
                 }
             }
         }
@@ -175,16 +195,27 @@ fun TikTokCreateStudioScreen(
         if (uri != null && !isPreparingMedia) {
             isPreparingMedia = true
             coroutineScope.launch {
-                val copied = PickerMediaCopyHelper.copyImageUriToAppCache(context, uri, prefix = "studio_cover")
-                isPreparingMedia = false
-                copied.onSuccess { localUri ->
-                    coverThumbnailUri = localUri
-                }.onFailure { err ->
-                    Toast.makeText(
+                try {
+                    val copied = PickerMediaCopyHelper.copyImageUriToAppCache(context, uri, prefix = "studio_cover")
+                    copied.onSuccess { localUri ->
+                        coverThumbnailUri = localUri
+                    }.onFailure { err ->
+                        AppSafety.safeToast(
+                            context,
+                            err.message ?: "Could not load selected cover image.",
+                            Toast.LENGTH_SHORT
+                        )
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    AppSafety.safeToast(
                         context,
-                        err.message ?: "Could not load selected cover image.",
+                        t.message ?: "Could not load selected cover image.",
                         Toast.LENGTH_SHORT
-                    ).show()
+                    )
+                } finally {
+                    isPreparingMedia = false
                 }
             }
         }
@@ -242,7 +273,7 @@ fun TikTokCreateStudioScreen(
                     onRecordingFailed = { reason ->
                         isRecording = false
                         recordProgress = 0f
-                        Toast.makeText(context, reason, Toast.LENGTH_SHORT).show()
+                        AppSafety.safeToast(context, reason, Toast.LENGTH_SHORT)
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -510,7 +541,7 @@ fun TikTokCreateStudioScreen(
                                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                                             )
                                         } catch (_: Throwable) {
-                                            Toast.makeText(context, "Unable to open video gallery on this device.", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Unable to open video gallery on this device.", Toast.LENGTH_SHORT)
                                         }
                                     }
                                 }
@@ -548,7 +579,7 @@ fun TikTokCreateStudioScreen(
             if (videoUri == Uri.EMPTY) {
                 LaunchedEffect(Unit) {
                     currentStage = 1
-                    Toast.makeText(context, "Please record or select a video from gallery first.", Toast.LENGTH_SHORT).show()
+                    AppSafety.safeToast(context, "Please record or select a video from gallery first.", Toast.LENGTH_SHORT)
                 }
             } else {
                 TikTokPreviewQuickEditScreen(
@@ -564,7 +595,7 @@ fun TikTokCreateStudioScreen(
             if (videoUri == Uri.EMPTY) {
                 LaunchedEffect(Unit) {
                     currentStage = 1
-                    Toast.makeText(context, "Please record or select a video from gallery first.", Toast.LENGTH_SHORT).show()
+                    AppSafety.safeToast(context, "Please record or select a video from gallery first.", Toast.LENGTH_SHORT)
                 }
             } else {
                 TikTokPostingSettingsScreen(
@@ -583,12 +614,12 @@ fun TikTokCreateStudioScreen(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         } catch (_: Throwable) {
-                            Toast.makeText(context, "Unable to open image picker.", Toast.LENGTH_SHORT).show()
+                            AppSafety.safeToast(context, "Unable to open image picker.", Toast.LENGTH_SHORT)
                         }
                     },
                     onSaveDraft = { draft ->
-                        savedDrafts = DraftsStore.saveDraft(context, currentUserId, draft)
-                        Toast.makeText(context, "Saved to Drafts (${savedDrafts.size})", Toast.LENGTH_SHORT).show()
+                        savedDrafts = runCatching { DraftsStore.saveDraft(context, currentUserId, draft) }.getOrDefault(savedDrafts)
+                        AppSafety.safeToast(context, "Saved to Drafts (${savedDrafts.size})", Toast.LENGTH_SHORT)
                         onCloseStudio()
                     },
                     onOpenSavedDrafts = { showDraftsSheet = true },
@@ -758,8 +789,8 @@ fun TikTokCreateStudioScreen(
                                             }
                                         }
                                         if (!isReadable || parsedUri == null) {
-                                            savedDrafts = DraftsStore.deleteDraft(context, currentUserId, draft.id)
-                                            Toast.makeText(context, "Draft video file was deleted from device storage.", Toast.LENGTH_SHORT).show()
+                                            savedDrafts = runCatching { DraftsStore.deleteDraft(context, currentUserId, draft.id) }.getOrDefault(savedDrafts)
+                                            AppSafety.safeToast(context, "Draft video file was deleted from device storage.", Toast.LENGTH_SHORT)
                                         } else {
                                             activeVideoUri = parsedUri
                                             draftCaptionOverride = draft.caption
@@ -806,7 +837,7 @@ fun TikTokCreateStudioScreen(
                                 }
                                 IconButton(
                                     onClick = {
-                                        savedDrafts = DraftsStore.deleteDraft(context, currentUserId, draft.id)
+                                        savedDrafts = runCatching { DraftsStore.deleteDraft(context, currentUserId, draft.id) }.getOrDefault(savedDrafts)
                                     }
                                 ) {
                                     Icon(

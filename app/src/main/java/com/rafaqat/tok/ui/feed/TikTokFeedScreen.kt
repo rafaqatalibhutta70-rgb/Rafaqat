@@ -1,13 +1,8 @@
 package com.rafaqat.tok.ui.feed
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import android.view.LayoutInflater
-import android.view.ViewGroup
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -108,17 +103,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.google.firebase.auth.AuthCredential
-import com.rafaqat.tok.R
 import com.rafaqat.tok.config.PlayStoreLinkHelper
 import com.rafaqat.tok.data.model.AdsConfig
 import com.rafaqat.tok.data.model.PublicFeedResult
 import com.rafaqat.tok.data.model.VideoComment
 import com.rafaqat.tok.data.model.VideoPost
 import com.rafaqat.tok.data.repository.formatCount
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.components.FeedSponsoredAdPage
 import com.rafaqat.tok.ui.components.InlineSponsoredAdCard
 import com.rafaqat.tok.ui.profile.launchRealGoogleSignIn
@@ -228,6 +222,7 @@ fun TikTokFeedScreen(
     var isFirstFrameRendered by remember { mutableStateOf(false) }
     var hasError by remember { mutableStateOf(false) }
     var isPausedByUser by remember { mutableStateOf(false) }
+    var autoRetriedVideoId by remember { mutableStateOf("") }
     val recordedViewsThisFeed = remember { mutableSetOf<String>() }
     val currentNowMillis by produceState(initialValue = System.currentTimeMillis()) {
         while (true) {
@@ -273,8 +268,26 @@ fun TikTokFeedScreen(
 
                 override fun onPlayerError(error: PlaybackException) {
                     Log.e("TikTokFeed", "ExoPlayer error on URL: $latestLoadedVideoUrl", error)
-                    hasError = true
-                    isBuffering = false
+                    val vid = latestLoadedVideoId
+                    val url = latestLoadedVideoUrl
+                    if (latestIsScreenActive && vid.isNotBlank() && url.isNotBlank() && autoRetriedVideoId != vid) {
+                        autoRetriedVideoId = vid
+                        hasError = false
+                        isBuffering = true
+                        val retried = runCatching {
+                            created?.stop()
+                            created?.setMediaItem(MediaItem.fromUri(url))
+                            created?.prepare()
+                            created?.playWhenReady = !latestIsPausedByUser
+                        }.isSuccess
+                        if (!retried) {
+                            hasError = true
+                            isBuffering = false
+                        }
+                    } else {
+                        hasError = true
+                        isBuffering = false
+                    }
                 }
             }
             created?.addListener(listener)
@@ -294,16 +307,34 @@ fun TikTokFeedScreen(
             onDispose {}
         } else {
             val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                    try { player.pause() } catch (_: Exception) {}
-                } else if (
-                    event == Lifecycle.Event.ON_RESUME &&
-                    latestIsScreenActive &&
-                    !latestIsPausedByUser &&
-                    !latestHasError &&
-                    latestLoadedVideoUrl.isNotBlank()
-                ) {
-                    try { player.play() } catch (_: Exception) {}
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE -> {
+                        try { player.pause() } catch (_: Exception) {}
+                    }
+                    Lifecycle.Event.ON_STOP -> {
+                        try {
+                            player.playWhenReady = false
+                            player.stop()
+                        } catch (_: Exception) {}
+                    }
+                    Lifecycle.Event.ON_RESUME -> {
+                        if (
+                            latestIsScreenActive &&
+                            !latestIsPausedByUser &&
+                            !latestHasError &&
+                            latestLoadedVideoUrl.isNotBlank()
+                        ) {
+                            try {
+                                if (player.playbackState == Player.STATE_IDLE) {
+                                    player.setMediaItem(MediaItem.fromUri(latestLoadedVideoUrl))
+                                    player.prepare()
+                                }
+                                player.playWhenReady = true
+                                player.play()
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    else -> {}
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -430,7 +461,7 @@ fun TikTokFeedScreen(
                                         onLoadingChanged = { isGoogleSigningIn = it },
                                         onCredentialReady = onGoogleCredential,
                                         onError = { msg ->
-                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, msg)
                                             onUploadClick()
                                         }
                                     )
@@ -556,6 +587,7 @@ fun TikTokFeedScreen(
                 } else if (loadedVideoId != currentVideo.id || loadedVideoUrl != currentCleanUrl) {
                     loadedVideoId = currentVideo.id
                     loadedVideoUrl = currentCleanUrl
+                    autoRetriedVideoId = ""
                     hasError = false
                     isBuffering = true
                     isFirstFrameRendered = false
@@ -564,8 +596,9 @@ fun TikTokFeedScreen(
                         player.setMediaItem(MediaItem.fromUri(currentCleanUrl))
                         player.prepare()
                         player.playWhenReady = isScreenActive
-                    } catch (e: Exception) {
-                        Log.e("TikTokFeed", "Error preparing video", e)
+                    } catch (t: Throwable) {
+                        AppSafety.rethrowIfCancellation(t)
+                        Log.e("TikTokFeed", "Error preparing video", t)
                         hasError = true
                         isBuffering = false
                     }
@@ -866,21 +899,19 @@ private fun TikTokVideoPageItem(
         if (isScreenActive && isCurrentPage && !hasError && sharedPlayer != null) {
             AndroidView(
                 factory = { ctx ->
-                    (LayoutInflater.from(ctx).inflate(R.layout.tiktok_player_view, null, false) as PlayerView).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
+                    AppSafety.createSafePlayerView(ctx).apply {
                         player = sharedPlayer
                     }
                 },
                 update = { view ->
-                    if (view.player !== sharedPlayer) {
-                        view.player = sharedPlayer
+                    runCatching {
+                        if (view.player !== sharedPlayer) {
+                            view.player = sharedPlayer
+                        }
                     }
                 },
                 onRelease = { view ->
-                    view.player = null
+                    runCatching { view.player = null }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -1116,7 +1147,7 @@ private fun TikTokVideoPageItem(
                         if (video.allowComments) {
                             onCommentClick()
                         } else {
-                            Toast.makeText(context, "Replies are turned off for this clip", Toast.LENGTH_SHORT).show()
+                            AppSafety.safeToast(context, "Replies are turned off for this clip")
                         }
                     }
                 )
@@ -1304,8 +1335,9 @@ fun VideoCommentsBottomSheet(
                 Spacer(modifier = Modifier.width(8.dp))
                 IconButton(
                     onClick = {
-                        if (commentText.isNotBlank()) {
-                            onAddComment(commentText)
+                        val trimmedComment = commentText.trim()
+                        if (trimmedComment.isNotBlank()) {
+                            onAddComment(trimmedComment)
                             commentText = ""
                         }
                     },
@@ -1376,23 +1408,21 @@ private fun VideoShareAndMoreBottomSheet(
                 title = "Share via Apps",
                 tint = TikTokWhite,
                 onClick = {
-                    try {
-                        val sendIntent = Intent().apply {
-                            action = Intent.ACTION_SEND
-                            putExtra(
-                                Intent.EXTRA_TEXT,
-                                "Watch @${video.username.ifBlank { "creator" }} on Vibza: ${video.caption}\n${PlayStoreLinkHelper.buildPlayStoreClipShareUrl(video.id)}"
-                            )
-                            type = "text/plain"
-                        }
-                        context.startActivity(
-                            Intent.createChooser(sendIntent, "Share Clip").apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
+                    val sendIntent = Intent().apply {
+                        action = Intent.ACTION_SEND
+                        putExtra(
+                            Intent.EXTRA_TEXT,
+                            "Watch @${video.username.ifBlank { "creator" }} on Vibza: ${video.caption}\n${PlayStoreLinkHelper.buildPlayStoreClipShareUrl(video.id)}"
                         )
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Unable to open share dialog.", Toast.LENGTH_SHORT).show()
+                        type = "text/plain"
                     }
+                    AppSafety.safeStartActivity(
+                        context,
+                        Intent.createChooser(sendIntent, "Share Clip").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        },
+                        "Unable to open share dialog."
+                    )
                     onDismiss()
                 }
             )
@@ -1402,14 +1432,14 @@ private fun VideoShareAndMoreBottomSheet(
                 title = "Copy Clip Link",
                 tint = TikTokWhite,
                 onClick = {
-                    try {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(
-                            ClipData.newPlainText("Vibza Clip", PlayStoreLinkHelper.buildPlayStoreClipShareUrl(video.id))
+                    if (!AppSafety.safeCopyToClipboard(
+                            context,
+                            "Vibza Clip",
+                            PlayStoreLinkHelper.buildPlayStoreClipShareUrl(video.id),
+                            "Vibza clip link copied!"
                         )
-                        Toast.makeText(context, "Vibza clip link copied!", Toast.LENGTH_SHORT).show()
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Could not copy link.", Toast.LENGTH_SHORT).show()
+                    ) {
+                        AppSafety.safeToast(context, "Could not copy link.")
                     }
                     onDismiss()
                 }
@@ -1420,14 +1450,14 @@ private fun VideoShareAndMoreBottomSheet(
                 title = "Copy App Link",
                 tint = TikTokWhite,
                 onClick = {
-                    try {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(
-                            ClipData.newPlainText("Vibza APKPure", PlayStoreLinkHelper.APP_STORE_URL)
+                    if (!AppSafety.safeCopyToClipboard(
+                            context,
+                            "Vibza APKPure",
+                            PlayStoreLinkHelper.APP_STORE_URL,
+                            "Vibza APKPure link copied!"
                         )
-                        Toast.makeText(context, "Vibza APKPure link copied!", Toast.LENGTH_SHORT).show()
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Could not copy link.", Toast.LENGTH_SHORT).show()
+                    ) {
+                        AppSafety.safeToast(context, "Could not copy link.")
                     }
                     onDismiss()
                 }

@@ -1,7 +1,6 @@
 package com.rafaqat.tok.ui.create
 
 import android.net.Uri
-import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -62,9 +61,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.ui.PlayerView
-import com.rafaqat.tok.R
 import com.rafaqat.tok.data.model.SoundTrack
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.feed.VideoPlayerSupport
 import com.rafaqat.tok.ui.theme.TikTokBlack
 import com.rafaqat.tok.ui.theme.TikTokCyan
@@ -166,13 +164,20 @@ fun TikTokPreviewQuickEditScreen(
         if (exoPlayer != null && !hasPreviewError) {
             AndroidView(
                 factory = { ctx ->
-                    (LayoutInflater.from(ctx).inflate(R.layout.tiktok_player_view, null, false) as PlayerView).apply {
+                    AppSafety.createSafePlayerView(ctx).apply {
                         player = exoPlayer
                         keepScreenOn = true
                     }
                 },
+                update = { playerView ->
+                    runCatching {
+                        if (playerView.player !== exoPlayer) {
+                            playerView.player = exoPlayer
+                        }
+                    }
+                },
                 onRelease = { playerView ->
-                    playerView.player = null
+                    runCatching { playerView.player = null }
                 },
                 modifier = Modifier.fillMaxSize()
             )

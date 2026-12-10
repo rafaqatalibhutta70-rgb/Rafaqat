@@ -30,6 +30,7 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.rafaqat.tok.R
 import com.rafaqat.tok.config.RafaqatTokConfig
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.data.model.AdsConfig
 import com.rafaqat.tok.data.model.ChatThread
 import com.rafaqat.tok.data.model.DailyTaskProgress
@@ -77,10 +78,22 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
-class RafaqatRepository(
-    private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
-    private val db: FirebaseFirestore = FirebaseFirestore.getInstance()
+class RafaqatRepository @JvmOverloads constructor(
+    private val providedAuth: FirebaseAuth? = null,
+    private val providedDb: FirebaseFirestore? = null
 ) {
+    private val authOrNull: FirebaseAuth?
+        get() = providedAuth ?: AppSafety.safeAuth()
+
+    private val dbOrNull: FirebaseFirestore?
+        get() = providedDb ?: AppSafety.safeFirestore()
+
+    private val auth: FirebaseAuth
+        get() = authOrNull ?: throw IllegalStateException("Authentication service is initializing. Please try again.")
+
+    private val db: FirebaseFirestore
+        get() = dbOrNull ?: throw IllegalStateException("Cloud database is temporarily unavailable. Please retry.")
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -88,10 +101,10 @@ class RafaqatRepository(
         .build()
 
     val currentUserId: String
-        get() = auth.currentUser?.uid ?: ""
+        get() = runCatching { authOrNull?.currentUser?.uid }.getOrNull() ?: ""
 
     val isUserSignedIn: Boolean
-        get() = auth.currentUser != null
+        get() = runCatching { authOrNull?.currentUser != null }.getOrDefault(false)
 
     fun generateInviteCodeForUid(uid: String): String {
         if (uid.isBlank()) return ""
@@ -104,7 +117,7 @@ class RafaqatRepository(
                 sb.append(alphabet[idx])
             }
             sb.toString()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             "VBZ-${uid.take(6).uppercase()}"
         }
     }
@@ -114,8 +127,8 @@ class RafaqatRepository(
             Result.success(block())
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(if (t is Exception) t else Exception(t.localizedMessage ?: "Unexpected error", t))
         }
     }
 
@@ -175,26 +188,34 @@ class RafaqatRepository(
     }
 
     fun observeUserProfile(uid: String): Flow<RafaqatUser> = callbackFlow {
-        if (uid.isBlank()) {
-            trySend(RafaqatUser())
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
+            trySend(RafaqatUser(uid = uid))
             close()
             return@callbackFlow
         }
-        val docRef = db.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
-        val listener = docRef.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.e("RafaqatRepository", "Error observing user profile", error)
-                trySend(RafaqatUser(uid = uid))
-                return@addSnapshotListener
-            }
-            if (snapshot == null || !snapshot.exists()) {
-                trySend(RafaqatUser(uid = uid))
-                return@addSnapshotListener
-            }
-            val user = mapDocToRafaqatUser(snapshot) ?: RafaqatUser(uid = snapshot.id)
-            trySend(user)
+        val listener = try {
+            safeDb.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.e("RafaqatRepository", "Error observing user profile", error)
+                        trySend(RafaqatUser(uid = uid))
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null || !snapshot.exists()) {
+                        trySend(RafaqatUser(uid = uid))
+                        return@addSnapshotListener
+                    }
+                    val user = mapDocToRafaqatUser(snapshot) ?: RafaqatUser(uid = snapshot.id)
+                    trySend(user)
+                }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserProfile init fallback", t)
+            trySend(RafaqatUser(uid = uid))
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun mapDocToVideoPost(doc: com.google.firebase.firestore.DocumentSnapshot): VideoPost? {
@@ -256,33 +277,54 @@ class RafaqatRepository(
     }
 
     fun observeUserVideos(uid: String): Flow<List<VideoPost>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
             .whereEqualTo("userId", uid)
 
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.e("RafaqatRepository", "Error observing user videos", error)
-                trySend(emptyList())
-                return@addSnapshotListener
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("RafaqatRepository", "Error observing user videos", error)
+                    trySend(emptyList())
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
+                }
+                val videos = snapshot.documents.mapNotNull { doc ->
+                    mapDocToVideoPost(doc)
+                }.sortedByDescending { it.timestamp }
+                trySend(videos)
             }
-            if (snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val videos = snapshot.documents.mapNotNull { doc ->
-                mapDocToVideoPost(doc)
-            }.sortedByDescending { it.timestamp }
-            trySend(videos)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserVideos init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observePublicVideosFeed(isAuthenticated: Boolean = isUserSignedIn): Flow<PublicFeedResult> = callbackFlow {
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(
+                PublicFeedResult(
+                    videos = emptyList(),
+                    isLoading = false,
+                    isPermissionDenied = false,
+                    errorMessage = "Cloud feed is reconnecting. Tap Retry shortly."
+                )
+            )
+            close()
+            return@callbackFlow
+        }
         trySend(PublicFeedResult(isLoading = true))
 
         val stateLock = Any()
@@ -321,20 +363,24 @@ class RafaqatRepository(
             launch(Dispatchers.IO) {
                 val found = mutableListOf<VideoPost>()
                 try {
-                    val legacySnap = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+                    val legacySnap = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
                         .whereEqualTo("private", false)
                         .get()
                         .await()
                     found.addAll(legacySnap.documents.mapNotNull { doc -> mapDocToVideoPost(doc) })
+                } catch (c: CancellationException) {
+                    throw c
                 } catch (_: Exception) {}
 
                 if (found.isEmpty()) {
                     try {
-                        val broadSnap = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+                        val broadSnap = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
                             .limit(100)
                             .get()
                             .await()
                         found.addAll(broadSnap.documents.mapNotNull { doc -> mapDocToVideoPost(doc) })
+                    } catch (c: CancellationException) {
+                        throw c
                     } catch (_: Exception) {}
                 }
                 val filtered = found.filter { !it.isPrivate && it.privacy != "Only Me" }
@@ -345,46 +391,53 @@ class RafaqatRepository(
             }
         }
 
-        val query = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
             .whereEqualTo("isPrivate", false)
 
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.e("RafaqatRepository", "Error observing all videos", error)
-                val isDenied = error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
-                val msg = if (isDenied) {
-                    if (isAuthenticated) {
-                        "Firestore rules blocked video feed access. Check Firebase Console rules or tap Retry."
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("RafaqatRepository", "Error observing all videos", error)
+                    val isDenied = error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    val msg = if (isDenied) {
+                        if (isAuthenticated) {
+                            "Firestore rules blocked video feed access. Check Firebase Console rules or tap Retry."
+                        } else {
+                            "Sign in with Google to watch and upload clips."
+                        }
                     } else {
-                        "Sign in with Google to watch and upload clips."
+                        error.localizedMessage ?: "Could not connect to feed."
                     }
+                    synchronized(stateLock) {
+                        primarySettled = true
+                        lastPermissionDenied = isDenied
+                        lastErrorMsg = msg
+                    }
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                val parsedPrimary = if (snapshot == null || snapshot.isEmpty) {
+                    emptyList()
                 } else {
-                    error.localizedMessage ?: "Could not connect to feed."
+                    snapshot.documents.mapNotNull { doc ->
+                        mapDocToVideoPost(doc)?.takeIf { !it.isPrivate }
+                    }
                 }
                 synchronized(stateLock) {
                     primarySettled = true
-                    lastPermissionDenied = isDenied
-                    lastErrorMsg = msg
+                    lastPermissionDenied = false
+                    lastErrorMsg = null
+                    primaryVideos = parsedPrimary
                 }
                 emitMerged()
-                return@addSnapshotListener
             }
-            val parsedPrimary = if (snapshot == null || snapshot.isEmpty) {
-                emptyList()
-            } else {
-                snapshot.documents.mapNotNull { doc ->
-                    mapDocToVideoPost(doc)?.takeIf { !it.isPrivate }
-                }
-            }
-            synchronized(stateLock) {
-                primarySettled = true
-                lastPermissionDenied = false
-                lastErrorMsg = null
-                primaryVideos = parsedPrimary
-            }
-            emitMerged()
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observePublicVideosFeed init fallback", t)
+            trySend(PublicFeedResult(videos = emptyList(), isLoading = false, errorMessage = "Could not connect to feed."))
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observeAllVideos(): Flow<List<VideoPost>> = kotlinx.coroutines.flow.flow {
@@ -535,11 +588,11 @@ class RafaqatRepository(
         if (context != null) {
             try {
                 CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w("RafaqatRepository", "Failed to clear credential state on logout", e)
             }
         }
-        auth.signOut()
+        runCatching { authOrNull?.signOut() }
     }
 
     private tailrec fun findActivityContext(context: Context): Activity? = when (context) {
@@ -702,33 +755,41 @@ class RafaqatRepository(
     }
 
     fun observeProfileViews(uid: String): Flow<List<ProfileViewEvent>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_USERS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS)
             .document(uid)
             .collection(RafaqatTokConfig.COLLECTION_PROFILE_VIEWS)
             .orderBy("viewedAtMillis", Query.Direction.DESCENDING)
             .limit(30)
 
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null || snapshot.isEmpty) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val views = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(ProfileViewEvent::class.java)?.copy(id = doc.id)
-                } catch (e: Exception) {
-                    Log.w("RafaqatRepository", "Failed parsing profile view ${doc.id}", e)
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null || snapshot.isEmpty) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
+                val views = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(ProfileViewEvent::class.java)?.copy(id = doc.id)
+                    } catch (e: Exception) {
+                        Log.w("RafaqatRepository", "Failed parsing profile view ${doc.id}", e)
+                        null
+                    }
+                }
+                trySend(views)
             }
-            trySend(views)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeProfileViews init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun uploadVideoToCloudinaryAndFirestore(
@@ -1103,39 +1164,50 @@ class RafaqatRepository(
     }
 
     fun observeUserLikedVideoIds(uid: String): Flow<Set<String>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptySet())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_LIKES)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_LIKES)
             .whereEqualTo("userId", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeUserLikedVideoIds error", error)
-                return@addSnapshotListener
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeUserLikedVideoIds error", error)
+                    return@addSnapshotListener
+                }
+                val ids = snapshot?.documents?.mapNotNull { doc ->
+                    doc.getString("videoId")?.ifBlank { null }
+                }?.toSet() ?: emptySet()
+                trySend(ids)
             }
-            val ids = snapshot?.documents?.mapNotNull { doc ->
-                doc.getString("videoId")?.ifBlank { null }
-            }?.toSet() ?: emptySet()
-            trySend(ids)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserLikedVideoIds init fallback", t)
+            trySend(emptySet())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun fetchLikedVideoIdsForVideos(uid: String, videoIds: List<String>): Set<String> = withContext(Dispatchers.IO) {
+        val safeDb = dbOrNull ?: return@withContext emptySet()
         if (uid.isBlank() || videoIds.isEmpty()) return@withContext emptySet()
         coroutineScope {
             videoIds.distinct().map { vid ->
                 async {
                     try {
-                        val doc = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+                        val doc = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
                             .document(vid)
                             .collection(RafaqatTokConfig.SUBCOLLECTION_LIKES)
                             .document(uid)
                             .get()
                             .await()
                         if (doc.exists()) vid else null
+                    } catch (c: CancellationException) {
+                        throw c
                     } catch (_: Exception) {
                         null
                     }
@@ -1185,24 +1257,32 @@ class RafaqatRepository(
     }
 
     fun observeUserSavedVideoIds(uid: String): Flow<Set<String>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptySet())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_SAVES)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_SAVES)
             .whereEqualTo("userId", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeUserSavedVideoIds error", error)
-                return@addSnapshotListener
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeUserSavedVideoIds error", error)
+                    return@addSnapshotListener
+                }
+                val ids = snapshot?.documents?.mapNotNull { doc ->
+                    doc.getString("videoId")?.ifBlank { null }
+                }?.toSet() ?: emptySet()
+                trySend(ids)
             }
-            val ids = snapshot?.documents?.mapNotNull { doc ->
-                doc.getString("videoId")?.ifBlank { null }
-            }?.toSet() ?: emptySet()
-            trySend(ids)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserSavedVideoIds init fallback", t)
+            trySend(emptySet())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun followUser(targetUserId: String): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -1292,58 +1372,87 @@ class RafaqatRepository(
     }
 
     fun observeFollowingIds(uid: String): Flow<Set<String>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptySet())
             close()
             return@callbackFlow
         }
-        val ref = db.collection(RafaqatTokConfig.COLLECTION_USERS)
+        val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS)
             .document(uid)
             .collection(RafaqatTokConfig.SUBCOLLECTION_FOLLOWING)
-        val listener = ref.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeFollowingIds error", error)
-                return@addSnapshotListener
+        val listener = try {
+            ref.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeFollowingIds error", error)
+                    return@addSnapshotListener
+                }
+                val ids = snapshot?.documents?.map { it.id }?.toSet() ?: emptySet()
+                trySend(ids)
             }
-            val ids = snapshot?.documents?.map { it.id }?.toSet() ?: emptySet()
-            trySend(ids)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeFollowingIds init fallback", t)
+            trySend(emptySet())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observeFollowerIds(uid: String): Flow<Set<String>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptySet())
             close()
             return@callbackFlow
         }
-        val ref = db.collection(RafaqatTokConfig.COLLECTION_USERS)
+        val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS)
             .document(uid)
             .collection(RafaqatTokConfig.SUBCOLLECTION_FOLLOWERS)
-        val listener = ref.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeFollowerIds error", error)
-                return@addSnapshotListener
+        val listener = try {
+            ref.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeFollowerIds error", error)
+                    return@addSnapshotListener
+                }
+                val ids = snapshot?.documents?.map { it.id }?.toSet() ?: emptySet()
+                trySend(ids)
             }
-            val ids = snapshot?.documents?.map { it.id }?.toSet() ?: emptySet()
-            trySend(ids)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeFollowerIds init fallback", t)
+            trySend(emptySet())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observeAllUsers(): Flow<List<RafaqatUser>> = callbackFlow {
-        val query = db.collection(RafaqatTokConfig.COLLECTION_USERS).limit(100)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val users = snapshot.documents.mapNotNull { doc ->
-                mapDocToRafaqatUser(doc)
-            }
-            trySend(users)
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS).limit(100)
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
+                }
+                val users = snapshot.documents.mapNotNull { doc ->
+                    mapDocToRafaqatUser(doc)
+                }
+                trySend(users)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeAllUsers init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun refreshRegisteredUsers(): Result<Int> = withContext(Dispatchers.IO) {
@@ -1467,32 +1576,40 @@ class RafaqatRepository(
     }
 
     fun observeVideoComments(videoId: String): Flow<List<VideoComment>> = callbackFlow {
-        if (videoId.isBlank()) {
+        val safeDb = dbOrNull
+        if (videoId.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEOS)
             .document(videoId)
             .collection(RafaqatTokConfig.SUBCOLLECTION_COMMENTS)
             .orderBy("timestamp", Query.Direction.DESCENDING)
             .limit(100)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val comments = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(VideoComment::class.java)?.copy(id = doc.id)
-                } catch (e: Exception) {
-                    Log.w("RafaqatRepository", "Failed parsing comment ${doc.id}", e)
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
+                val comments = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(VideoComment::class.java)?.copy(id = doc.id)
+                    } catch (e: Exception) {
+                        Log.w("RafaqatRepository", "Failed parsing comment ${doc.id}", e)
+                        null
+                    }
+                }
+                trySend(comments)
             }
-            trySend(comments)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeVideoComments init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun addVideoComment(videoId: String, text: String, user: RafaqatUser): Result<Unit> = withContext(Dispatchers.IO) {
@@ -1579,30 +1696,43 @@ class RafaqatRepository(
     @Volatile var remoteFilterEnabled: Boolean = true
 
     fun observeRemoteConfig(): Flow<RemoteAppConfig> = callbackFlow {
-        val ref = db.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_MASTER_REMOTE_CONFIG)
-        val listener = ref.addSnapshotListener { snap, error ->
-            if (error != null) { Log.e("RafaqatRepository", "observeRemoteConfig error", error); return@addSnapshotListener }
-            val cfg = try {
-                if (snap != null && snap.exists()) RemoteAppConfig(
-                    maintenanceMode = snap.safeBoolean("maintenanceMode") ?: false,
-                    maintenanceMessage = snap.safeString("maintenanceMessage"),
-                    disableLiveStreaming = snap.safeBoolean("disableLiveStreaming") ?: false,
-                    disableVideoUploads = snap.safeBoolean("disableVideoUploads") ?: false,
-                    disableRechargeAndWithdraw = snap.safeBoolean("disableRechargeAndWithdraw") ?: false,
-                    emergencyLockdown = snap.safeBoolean("emergencyLockdown") ?: false,
-                    latestVersionCode = (snap.safeLong("latestVersionCode") ?: 0L).coerceAtLeast(0L),
-                    latestVersionName = snap.safeString("latestVersionName"),
-                    updateUrl = snap.safeString("updateUrl"),
-                    updateMessage = snap.safeString("updateMessage"),
-                    forceUpdate = snap.safeBoolean("forceUpdate") ?: false
-                ) else RemoteAppConfig()
-            } catch (e: Exception) {
-                Log.w("RafaqatRepository", "observeRemoteConfig parse fallback", e)
-                RemoteAppConfig()
-            }
-            trySend(cfg)
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(RemoteAppConfig())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_MASTER_REMOTE_CONFIG)
+        val listener = try {
+            ref.addSnapshotListener { snap, error ->
+                if (error != null) { Log.e("RafaqatRepository", "observeRemoteConfig error", error); return@addSnapshotListener }
+                val cfg = try {
+                    if (snap != null && snap.exists()) RemoteAppConfig(
+                        maintenanceMode = snap.safeBoolean("maintenanceMode") ?: false,
+                        maintenanceMessage = snap.safeString("maintenanceMessage"),
+                        disableLiveStreaming = snap.safeBoolean("disableLiveStreaming") ?: false,
+                        disableVideoUploads = snap.safeBoolean("disableVideoUploads") ?: false,
+                        disableRechargeAndWithdraw = snap.safeBoolean("disableRechargeAndWithdraw") ?: false,
+                        emergencyLockdown = snap.safeBoolean("emergencyLockdown") ?: false,
+                        latestVersionCode = (snap.safeLong("latestVersionCode") ?: 0L).coerceAtLeast(0L),
+                        latestVersionName = snap.safeString("latestVersionName"),
+                        updateUrl = snap.safeString("updateUrl"),
+                        updateMessage = snap.safeString("updateMessage"),
+                        forceUpdate = snap.safeBoolean("forceUpdate") ?: false
+                    ) else RemoteAppConfig()
+                } catch (e: Exception) {
+                    Log.w("RafaqatRepository", "observeRemoteConfig parse fallback", e)
+                    RemoteAppConfig()
+                }
+                trySend(cfg)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeRemoteConfig init fallback", t)
+            trySend(RemoteAppConfig())
+            close()
+            return@callbackFlow
+        }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     private fun isDemoPlaceholderAdText(text: String?): Boolean {
@@ -1619,95 +1749,134 @@ class RafaqatRepository(
     }
 
     fun observeBadWordsConfig(): Flow<Pair<Boolean, List<String>>> = callbackFlow {
-        val ref = db.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_BAD_WORDS_FILTER)
-        val listener = ref.addSnapshotListener { snap, error ->
-            if (error != null) { Log.e("RafaqatRepository", "observeBadWordsConfig error", error); return@addSnapshotListener }
-            val parsed = try {
-                val enabled = snap?.safeBoolean("filterEnabled") ?: true
-                val words = (snap?.get("blockedWords") as? List<*>)?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
-                Pair(enabled, words)
-            } catch (e: Exception) {
-                Log.w("RafaqatRepository", "observeBadWordsConfig parse fallback", e)
-                Pair(true, emptyList())
-            }
-            trySend(parsed)
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(Pair(true, emptyList()))
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_BAD_WORDS_FILTER)
+        val listener = try {
+            ref.addSnapshotListener { snap, error ->
+                if (error != null) { Log.e("RafaqatRepository", "observeBadWordsConfig error", error); return@addSnapshotListener }
+                val parsed = try {
+                    val enabled = snap?.safeBoolean("filterEnabled") ?: true
+                    val words = (snap?.get("blockedWords") as? List<*>)?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+                    Pair(enabled, words)
+                } catch (e: Exception) {
+                    Log.w("RafaqatRepository", "observeBadWordsConfig parse fallback", e)
+                    Pair(true, emptyList())
+                }
+                trySend(parsed)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeBadWordsConfig init fallback", t)
+            trySend(Pair(true, emptyList()))
+            close()
+            return@callbackFlow
+        }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observeAdsConfig(isAuthenticated: Boolean = true): Flow<AdsConfig> {
         val docFlow = callbackFlow {
-            val ref = db.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_ADS_CONFIG)
-            val listener = ref.addSnapshotListener { snap, error ->
-                if (error != null) {
-                    Log.w("RafaqatRepository", "observeAdsConfig doc fallback", error)
-                    trySend(AdsConfig())
-                    return@addSnapshotListener
-                }
-                val cfg = try {
-                    if (snap != null && snap.exists()) {
-                        val creatorShare = (snap.safeLong("creatorSharePercent")
-                            ?: RafaqatTokConfig.MONETIZE_CREATOR_SHARE_PERCENT.toLong())
-                            .toInt()
-                            .coerceIn(10, 90)
-                        val adminShare = 100 - creatorShare
-                        val rawTitle = snap.safeString("defaultTitle")
-                        val rawSubtitle = snap.safeString("defaultSubtitle")
-                        val rawCta = snap.safeString("defaultCtaText")
-                        AdsConfig(
-                            isEnabled = snap.safeBoolean("isEnabled") ?: true,
-                            feedAdInterval = (snap.safeLong("feedAdInterval") ?: 5L).toInt().coerceIn(1, 50),
-                            followAdInterval = (snap.safeLong("followAdInterval") ?: 5L).toInt().coerceIn(1, 50),
-                            optionAdInterval = (snap.safeLong("optionAdInterval") ?: 5L).toInt().coerceIn(1, 50),
-                            defaultTitle = if (isDemoPlaceholderAdText(rawTitle)) "" else rawTitle,
-                            defaultSubtitle = if (isDemoPlaceholderAdText(rawSubtitle)) "" else rawSubtitle,
-                            defaultBadge = snap.safeString("defaultBadge").ifBlank { "Ad" },
-                            defaultCtaText = if (isDemoPlaceholderAdText(rawCta)) "Visit" else rawCta,
-                            defaultClickUrl = snap.safeString("defaultClickUrl"),
-                            defaultImageUrl = snap.safeString("defaultImageUrl"),
-                            defaultVideoUrl = snap.safeString("defaultVideoUrl"),
-                            creatorSharePercent = creatorShare,
-                            adminSharePercent = adminShare,
-                            adRatePer1000AdsPkr = (snap.safeLong("adRatePer1000AdsPkr") ?: 0L).coerceAtLeast(0L)
-                        )
-                    } else {
+            val safeDb = dbOrNull
+            if (safeDb == null) {
+                trySend(AdsConfig())
+                close()
+                return@callbackFlow
+            }
+            val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_APP_CONFIG).document(RafaqatTokConfig.DOC_ADS_CONFIG)
+            val listener = try {
+                ref.addSnapshotListener { snap, error ->
+                    if (error != null) {
+                        Log.w("RafaqatRepository", "observeAdsConfig doc fallback", error)
+                        trySend(AdsConfig())
+                        return@addSnapshotListener
+                    }
+                    val cfg = try {
+                        if (snap != null && snap.exists()) {
+                            val creatorShare = (snap.safeLong("creatorSharePercent")
+                                ?: RafaqatTokConfig.MONETIZE_CREATOR_SHARE_PERCENT.toLong())
+                                .toInt()
+                                .coerceIn(10, 90)
+                            val adminShare = 100 - creatorShare
+                            val rawTitle = snap.safeString("defaultTitle")
+                            val rawSubtitle = snap.safeString("defaultSubtitle")
+                            val rawCta = snap.safeString("defaultCtaText")
+                            AdsConfig(
+                                isEnabled = snap.safeBoolean("isEnabled") ?: true,
+                                feedAdInterval = (snap.safeLong("feedAdInterval") ?: 5L).toInt().coerceIn(1, 50),
+                                followAdInterval = (snap.safeLong("followAdInterval") ?: 5L).toInt().coerceIn(1, 50),
+                                optionAdInterval = (snap.safeLong("optionAdInterval") ?: 5L).toInt().coerceIn(1, 50),
+                                defaultTitle = if (isDemoPlaceholderAdText(rawTitle)) "" else rawTitle,
+                                defaultSubtitle = if (isDemoPlaceholderAdText(rawSubtitle)) "" else rawSubtitle,
+                                defaultBadge = snap.safeString("defaultBadge").ifBlank { "Ad" },
+                                defaultCtaText = if (isDemoPlaceholderAdText(rawCta)) "Visit" else rawCta,
+                                defaultClickUrl = snap.safeString("defaultClickUrl"),
+                                defaultImageUrl = snap.safeString("defaultImageUrl"),
+                                defaultVideoUrl = snap.safeString("defaultVideoUrl"),
+                                creatorSharePercent = creatorShare,
+                                adminSharePercent = adminShare,
+                                adRatePer1000AdsPkr = (snap.safeLong("adRatePer1000AdsPkr") ?: 0L).coerceAtLeast(0L)
+                            )
+                        } else {
+                            AdsConfig()
+                        }
+                    } catch (e: Exception) {
+                        Log.w("RafaqatRepository", "observeAdsConfig parse fallback", e)
                         AdsConfig()
                     }
-                } catch (e: Exception) {
-                    Log.w("RafaqatRepository", "observeAdsConfig parse fallback", e)
-                    AdsConfig()
+                    trySend(cfg)
                 }
-                trySend(cfg)
+            } catch (t: Throwable) {
+                Log.w("RafaqatRepository", "observeAdsConfig init fallback", t)
+                trySend(AdsConfig())
+                close()
+                return@callbackFlow
             }
-            awaitClose { listener.remove() }
+            awaitClose { runCatching { listener.remove() } }
         }
 
         val itemsFlow: Flow<List<SponsoredAdItem>> = if (!isAuthenticated) {
             kotlinx.coroutines.flow.flowOf(emptyList())
         } else {
             callbackFlow {
-                val ref = db.collection(RafaqatTokConfig.COLLECTION_SPONSORED_ADS)
-                val listener = ref.addSnapshotListener { snap, error ->
-                    if (error != null || snap == null) {
-                        trySend(emptyList())
-                        return@addSnapshotListener
-                    }
-                    val list = snap.documents.mapNotNull { doc ->
-                        try {
-                            doc.toObject(SponsoredAdItem::class.java)?.copy(id = doc.id)
-                        } catch (_: Exception) {
-                            null
-                        }
-                    }.filter { item ->
-                        item.active &&
-                            (item.clickUrl.startsWith("http://", ignoreCase = true) ||
-                                item.clickUrl.startsWith("https://", ignoreCase = true)) &&
-                            !isDemoPlaceholderAdText(item.title) &&
-                            !isDemoPlaceholderAdText(item.subtitle)
-                    }.sortedByDescending { it.priority }
-                    trySend(list)
+                val safeDb = dbOrNull
+                if (safeDb == null) {
+                    trySend(emptyList())
+                    close()
+                    return@callbackFlow
                 }
-                awaitClose { listener.remove() }
+                val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_SPONSORED_ADS)
+                val listener = try {
+                    ref.addSnapshotListener { snap, error ->
+                        if (error != null || snap == null) {
+                            trySend(emptyList())
+                            return@addSnapshotListener
+                        }
+                        val list = snap.documents.mapNotNull { doc ->
+                            try {
+                                doc.toObject(SponsoredAdItem::class.java)?.copy(id = doc.id)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }.filter { item ->
+                            item.active &&
+                                (item.clickUrl.startsWith("http://", ignoreCase = true) ||
+                                    item.clickUrl.startsWith("https://", ignoreCase = true)) &&
+                                !isDemoPlaceholderAdText(item.title) &&
+                                !isDemoPlaceholderAdText(item.subtitle)
+                        }.sortedByDescending { it.priority }
+                        trySend(list)
+                    }
+                } catch (t: Throwable) {
+                    Log.w("RafaqatRepository", "observeSponsoredAds init fallback", t)
+                    trySend(emptyList())
+                    close()
+                    return@callbackFlow
+                }
+                awaitClose { runCatching { listener.remove() } }
             }
         }
 
@@ -1748,25 +1917,38 @@ class RafaqatRepository(
     fun isContentAbusive(text: String): Boolean = detectAbusiveContent(text).first
 
     fun observeVideoTemplates(): Flow<List<VideoTemplate>> = callbackFlow {
-        val query = db.collection(RafaqatTokConfig.COLLECTION_VIDEO_TEMPLATES)
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_VIDEO_TEMPLATES)
             .orderBy("timestamp", Query.Direction.DESCENDING)
 
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val templates = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(VideoTemplate::class.java)?.copy(id = doc.id)
-                } catch (e: Exception) {
-                    Log.w("RafaqatRepository", "Failed parsing template ${doc.id}", e)
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
+                val templates = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(VideoTemplate::class.java)?.copy(id = doc.id)
+                    } catch (e: Exception) {
+                        Log.w("RafaqatRepository", "Failed parsing template ${doc.id}", e)
+                        null
+                    }
+                }
+                trySend(templates)
             }
-            trySend(templates)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeVideoTemplates init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun uploadVideoTemplate(
@@ -1957,31 +2139,39 @@ class RafaqatRepository(
     }
 
     fun observeNotifications(uid: String): Flow<List<NotificationEvent>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_USERS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS)
             .document(uid)
             .collection(RafaqatTokConfig.SUBCOLLECTION_NOTIFICATIONS)
             .orderBy("timestamp", Query.Direction.DESCENDING)
             .limit(60)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val list = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(NotificationEvent::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
+                val list = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(NotificationEvent::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                trySend(list)
             }
-            trySend(list)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeNotifications init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun markNotificationsRead(uid: String) = withContext(Dispatchers.IO) {
@@ -2084,24 +2274,32 @@ class RafaqatRepository(
     }
 
     fun observeUserRepostedVideoIds(uid: String): Flow<Set<String>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptySet())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_REPOSTS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_REPOSTS)
             .whereEqualTo("userId", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeUserRepostedVideoIds error", error)
-                return@addSnapshotListener
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeUserRepostedVideoIds error", error)
+                    return@addSnapshotListener
+                }
+                val ids = snapshot?.documents?.mapNotNull { doc ->
+                    doc.getString("videoId")?.ifBlank { null }
+                }?.toSet() ?: emptySet()
+                trySend(ids)
             }
-            val ids = snapshot?.documents?.mapNotNull { doc ->
-                doc.getString("videoId")?.ifBlank { null }
-            }?.toSet() ?: emptySet()
-            trySend(ids)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserRepostedVideoIds init fallback", t)
+            trySend(emptySet())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun deleteOwnVideo(videoId: String): Result<Unit> = withContext(Dispatchers.IO) {
@@ -2153,56 +2351,72 @@ class RafaqatRepository(
     }
 
     fun observeUserChats(uid: String): Flow<List<ChatThread>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_CHATS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_CHATS)
             .whereArrayContains("participants", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val threads = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(ChatThread::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
-            }.sortedByDescending { it.lastTimestamp }
-            trySend(threads)
+                val threads = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(ChatThread::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }.sortedByDescending { it.lastTimestamp }
+                trySend(threads)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserChats init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     fun observeChatMessages(chatId: String): Flow<List<DirectMessage>> = callbackFlow {
-        if (chatId.isBlank()) {
+        val safeDb = dbOrNull
+        if (chatId.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_CHATS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_CHATS)
             .document(chatId)
             .collection(RafaqatTokConfig.SUBCOLLECTION_MESSAGES)
             .orderBy("timestamp", Query.Direction.ASCENDING)
             .limit(150)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val messages = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(DirectMessage::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
+                val messages = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(DirectMessage::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                trySend(messages)
             }
-            trySend(messages)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeChatMessages init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun sendDirectMessage(
@@ -2274,22 +2488,35 @@ class RafaqatRepository(
     }
 
     fun observeSounds(): Flow<List<SoundTrack>> = callbackFlow {
-        val query = db.collection(RafaqatTokConfig.COLLECTION_SOUNDS)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val list = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(SoundTrack::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            trySend(list)
+        val safeDb = dbOrNull
+        if (safeDb == null) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_SOUNDS)
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
+                }
+                val list = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(SoundTrack::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                trySend(list)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeSounds init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     // ----------------------------------------------------
@@ -2303,10 +2530,11 @@ class RafaqatRepository(
 
     private suspend fun grantDailyUploadCoinReward(uid: String, videoId: String): Triple<Long, Int, Boolean> {
         val dateKey = todayPktDateKey()
-        val userRef = db.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
+        val safeDb = dbOrNull ?: return Triple(0L, 0, false)
+        val userRef = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
         val taskRef = userRef.collection(RafaqatTokConfig.SUBCOLLECTION_DAILY_TASKS).document(dateKey)
         return try {
-            db.runTransaction { transaction ->
+            safeDb.runTransaction { transaction ->
                 val taskSnap = transaction.get(taskRef)
                 val userSnap = transaction.get(userRef)
                 val currentCount = (taskSnap.safeLong("uploadRewardCount") ?: 0L).toInt().coerceAtLeast(0)
@@ -2341,6 +2569,8 @@ class RafaqatRepository(
                 )
                 Triple(RafaqatTokConfig.DAILY_UPLOAD_COIN_REWARD, newCount, false)
             }.await()
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             Log.w("RafaqatRepository", "Daily upload coin reward skipped", e)
             Triple(0L, 0, false)
@@ -2348,38 +2578,46 @@ class RafaqatRepository(
     }
 
     fun observeDailyTaskProgress(uid: String): Flow<DailyTaskProgress> = callbackFlow {
-        if (uid.isBlank()) {
-            trySend(DailyTaskProgress())
+        val safeDb = dbOrNull
+        val dateKey = todayPktDateKey()
+        if (uid.isBlank() || safeDb == null) {
+            trySend(DailyTaskProgress(dateKey = dateKey))
             close()
             return@callbackFlow
         }
-        val dateKey = todayPktDateKey()
-        val ref = db.collection(RafaqatTokConfig.COLLECTION_USERS)
+        val ref = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS)
             .document(uid)
             .collection(RafaqatTokConfig.SUBCOLLECTION_DAILY_TASKS)
             .document(dateKey)
-        val listener = ref.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                Log.w("RafaqatRepository", "observeDailyTaskProgress error", error)
-                trySend(DailyTaskProgress(dateKey = dateKey))
-                return@addSnapshotListener
+        val listener = try {
+            ref.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("RafaqatRepository", "observeDailyTaskProgress error", error)
+                    trySend(DailyTaskProgress(dateKey = dateKey))
+                    return@addSnapshotListener
+                }
+                if (snapshot == null || !snapshot.exists()) {
+                    trySend(DailyTaskProgress(dateKey = dateKey))
+                    return@addSnapshotListener
+                }
+                val parsed = try {
+                    snapshot.toObject(DailyTaskProgress::class.java)?.copy(dateKey = snapshot.id)
+                } catch (_: Exception) {
+                    null
+                } ?: DailyTaskProgress(
+                    dateKey = snapshot.id,
+                    uploadRewardCount = (snapshot.safeLong("uploadRewardCount") ?: 0L).toInt(),
+                    uploadCoinsToday = snapshot.safeLong("uploadCoinsToday") ?: 0L
+                )
+                trySend(parsed)
             }
-            if (snapshot == null || !snapshot.exists()) {
-                trySend(DailyTaskProgress(dateKey = dateKey))
-                return@addSnapshotListener
-            }
-            val parsed = try {
-                snapshot.toObject(DailyTaskProgress::class.java)?.copy(dateKey = snapshot.id)
-            } catch (_: Exception) {
-                null
-            } ?: DailyTaskProgress(
-                dateKey = snapshot.id,
-                uploadRewardCount = (snapshot.safeLong("uploadRewardCount") ?: 0L).toInt(),
-                uploadCoinsToday = snapshot.safeLong("uploadCoinsToday") ?: 0L
-            )
-            trySend(parsed)
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeDailyTaskProgress init fallback", t)
+            trySend(DailyTaskProgress(dateKey = dateKey))
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun claimRewardedAdCoins(rewardCoins: Long = 25L): Result<Long> = withContext(Dispatchers.IO) {
@@ -2647,28 +2885,36 @@ class RafaqatRepository(
     }
 
     fun observeUserWithdrawRequests(uid: String): Flow<List<WithdrawRequestItem>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_WITHDRAW_REQUESTS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_WITHDRAW_REQUESTS)
             .whereEqualTo("userId", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val list = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(WithdrawRequestItem::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
-            }.sortedByDescending { it.timestamp }
-            trySend(list)
+                val list = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(WithdrawRequestItem::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }.sortedByDescending { it.timestamp }
+                trySend(list)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserWithdrawRequests init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 
     suspend fun claimInviteCode(rawCode: String, deviceId: String): Result<String> = withContext(Dispatchers.IO) {
@@ -2804,7 +3050,8 @@ class RafaqatRepository(
         inviteeAvatar: String
     ) {
         try {
-            val referralRef = db.collection(RafaqatTokConfig.COLLECTION_REFERRALS).document(inviteeUid)
+            val safeDb = dbOrNull ?: return
+            val referralRef = safeDb.collection(RafaqatTokConfig.COLLECTION_REFERRALS).document(inviteeUid)
             val refSnap = referralRef.get().await()
             if (!refSnap.exists()) return
             val status = refSnap.getString("status") ?: "pending"
@@ -2812,9 +3059,9 @@ class RafaqatRepository(
             val inviterUid = refSnap.getString("inviterUid") ?: return
             if (inviterUid.isBlank()) return
 
-            val inviterRef = db.collection(RafaqatTokConfig.COLLECTION_USERS).document(inviterUid)
+            val inviterRef = safeDb.collection(RafaqatTokConfig.COLLECTION_USERS).document(inviterUid)
             val now = System.currentTimeMillis()
-            val promoted = db.runTransaction { tx ->
+            val promoted = safeDb.runTransaction { tx ->
                 val curRefSnap = tx.get(referralRef)
                 if (!curRefSnap.exists() || curRefSnap.getString("status") == "verified") {
                     return@runTransaction false
@@ -2846,34 +3093,44 @@ class RafaqatRepository(
                     message = "posted their first clip! (+1 Verified Invite toward Monetization)"
                 )
             }
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             Log.w("RafaqatRepository", "verifyPendingReferralOnPublicUpload skipped", e)
         }
     }
 
     fun observeUserReferrals(uid: String): Flow<List<ReferralInviteItem>> = callbackFlow {
-        if (uid.isBlank()) {
+        val safeDb = dbOrNull
+        if (uid.isBlank() || safeDb == null) {
             trySend(emptyList())
             close()
             return@callbackFlow
         }
-        val query = db.collection(RafaqatTokConfig.COLLECTION_REFERRALS)
+        val query = safeDb.collection(RafaqatTokConfig.COLLECTION_REFERRALS)
             .whereEqualTo("inviterUid", uid)
-        val listener = query.addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) {
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val list = snapshot.documents.mapNotNull { doc ->
-                try {
-                    doc.toObject(ReferralInviteItem::class.java)?.copy(id = doc.id)
-                } catch (_: Exception) {
-                    null
+        val listener = try {
+            query.addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    trySend(emptyList())
+                    return@addSnapshotListener
                 }
-            }.sortedByDescending { it.createdAt }
-            trySend(list)
+                val list = snapshot.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(ReferralInviteItem::class.java)?.copy(id = doc.id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }.sortedByDescending { it.createdAt }
+                trySend(list)
+            }
+        } catch (t: Throwable) {
+            Log.w("RafaqatRepository", "observeUserReferrals init fallback", t)
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        awaitClose { listener.remove() }
+        awaitClose { runCatching { listener.remove() } }
     }
 }
 

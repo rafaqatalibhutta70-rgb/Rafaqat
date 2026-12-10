@@ -1,7 +1,6 @@
 package com.rafaqat.tok.ui.create
 
 import android.net.Uri
-import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -70,9 +69,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
-import com.rafaqat.tok.R
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.feed.VideoPlayerSupport
 import com.rafaqat.tok.data.model.SoundTrack
 import com.rafaqat.tok.data.model.VideoDraft
@@ -89,6 +87,7 @@ import com.rafaqat.tok.ui.theme.TikTokElevatedSurface
 import com.rafaqat.tok.ui.theme.TikTokMutedGray
 import com.rafaqat.tok.ui.theme.TikTokRed
 import com.rafaqat.tok.ui.theme.TikTokWhite
+import kotlinx.coroutines.delay
 
 /**
  * Stage 3: TikTok Final Posting & Settings Screen.
@@ -170,6 +169,13 @@ fun TikTokPostingSettingsScreen(
 
     LaunchedEffect(submitResetKey) {
         if (submitResetKey > 0) {
+            isSubmittingPost = false
+        }
+    }
+
+    LaunchedEffect(isSubmittingPost) {
+        if (isSubmittingPost) {
+            delay(20_000L)
             isSubmittingPost = false
         }
     }
@@ -314,12 +320,19 @@ fun TikTokPostingSettingsScreen(
                     if (miniPlayer != null && coverThumbnailUrl.isNullOrBlank()) {
                         AndroidView(
                             factory = { ctx ->
-                                (LayoutInflater.from(ctx).inflate(R.layout.tiktok_player_view, null, false) as PlayerView).apply {
+                                AppSafety.createSafePlayerView(ctx).apply {
                                     player = miniPlayer
                                 }
                             },
+                            update = { playerView ->
+                                runCatching {
+                                    if (playerView.player !== miniPlayer) {
+                                        playerView.player = miniPlayer
+                                    }
+                                }
+                            },
                             onRelease = { playerView ->
-                                playerView.player = null
+                                runCatching { playerView.player = null }
                             },
                             modifier = Modifier.fillMaxSize()
                         )

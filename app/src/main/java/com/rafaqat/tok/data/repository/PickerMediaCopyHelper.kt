@@ -2,6 +2,7 @@ package com.rafaqat.tok.data.repository
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -23,6 +24,7 @@ object PickerMediaCopyHelper {
         if (sourceUri == Uri.EMPTY) {
             return@withContext Result.failure(IllegalArgumentException("No video selected."))
         }
+        var destFile: File? = null
         try {
             if (sourceUri.scheme == "file") {
                 val existingPath = sourceUri.path.orEmpty()
@@ -39,7 +41,7 @@ object PickerMediaCopyHelper {
             }
             pruneOldFiles(pendingDir)
 
-            val destFile = File(pendingDir, "picked_vid_${System.currentTimeMillis()}.mp4")
+            destFile = File(pendingDir, "picked_vid_${System.currentTimeMillis()}.mp4")
             val opened = appCtx.contentResolver.openInputStream(sourceUri)
                 ?: return@withContext Result.failure(IllegalStateException("Cannot read selected video file."))
 
@@ -54,9 +56,14 @@ object PickerMediaCopyHelper {
                 return@withContext Result.failure(IllegalStateException("Selected video file is empty."))
             }
             Result.success(Uri.fromFile(destFile))
+        } catch (c: CancellationException) {
+            runCatching { destFile?.delete() }
+            throw c
         } catch (e: SecurityException) {
+            runCatching { destFile?.delete() }
             Result.failure(Exception("Permission to access this video expired. Please pick it again.", e))
         } catch (t: Throwable) {
+            runCatching { destFile?.delete() }
             Result.failure(Exception(t.localizedMessage ?: "Failed to prepare selected video.", t))
         }
     }
@@ -69,6 +76,7 @@ object PickerMediaCopyHelper {
         if (sourceUri == Uri.EMPTY) {
             return@withContext Result.failure(IllegalArgumentException("No image selected."))
         }
+        var destFile: File? = null
         try {
             if (sourceUri.scheme == "file") {
                 val existingPath = sourceUri.path.orEmpty()
@@ -80,7 +88,8 @@ object PickerMediaCopyHelper {
             }
 
             val appCtx = context.applicationContext
-            val destFile = File(appCtx.cacheDir, "${prefix}_${System.currentTimeMillis()}.jpg")
+            if (!appCtx.cacheDir.exists()) appCtx.cacheDir.mkdirs()
+            destFile = File(appCtx.cacheDir, "${prefix}_${System.currentTimeMillis()}.jpg")
             val opened = appCtx.contentResolver.openInputStream(sourceUri)
                 ?: return@withContext Result.failure(IllegalStateException("Cannot read selected image."))
 
@@ -95,9 +104,14 @@ object PickerMediaCopyHelper {
                 return@withContext Result.failure(IllegalStateException("Selected image is empty."))
             }
             Result.success(Uri.fromFile(destFile))
+        } catch (c: CancellationException) {
+            runCatching { destFile?.delete() }
+            throw c
         } catch (e: SecurityException) {
+            runCatching { destFile?.delete() }
             Result.failure(Exception("Permission to access this image expired. Please pick it again.", e))
         } catch (t: Throwable) {
+            runCatching { destFile?.delete() }
             Result.failure(Exception(t.localizedMessage ?: "Failed to prepare selected image.", t))
         }
     }

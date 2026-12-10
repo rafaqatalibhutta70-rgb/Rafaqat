@@ -76,15 +76,26 @@ object DraftsStore {
     }
 
     fun getDrafts(context: Context, uid: String): List<VideoDraft> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(keyForUser(uid), null) ?: return emptyList()
         return try {
+            val appCtx = context.applicationContext ?: context
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val key = keyForUser(uid)
+            val raw = prefs.getString(key, null) ?: return emptyList()
             val arr = JSONArray(raw)
             val list = mutableListOf<VideoDraft>()
+            var prunedStale = false
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val uri = obj.optString("videoUriString")
+                val uri = obj.optString("videoUriString").trim()
                 if (uri.isBlank()) continue
+                val parsed = runCatching { Uri.parse(uri) }.getOrNull()
+                if (parsed?.scheme == "file") {
+                    val f = File(parsed.path.orEmpty())
+                    if (!f.exists() || f.length() <= 0L) {
+                        prunedStale = true
+                        continue
+                    }
+                }
                 list.add(
                     VideoDraft(
                         id = obj.optString("id"),
@@ -99,21 +110,33 @@ object DraftsStore {
                     )
                 )
             }
-            list.sortedByDescending { it.savedAtMillis }
-        } catch (_: Exception) {
+            val sorted = list.sortedByDescending { it.savedAtMillis }
+            if (prunedStale) {
+                persist(appCtx, uid, sorted)
+            }
+            sorted
+        } catch (_: Throwable) {
+            runCatching {
+                (context.applicationContext ?: context)
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(keyForUser(uid))
+                    .apply()
+            }
             emptyList()
         }
     }
 
     fun saveDraft(context: Context, uid: String, draft: VideoDraft): List<VideoDraft> {
+        val appCtx = context.applicationContext ?: context
         val persistedVideoUri = copyUriToPersistentDraftFile(
-            context = context,
+            context = appCtx,
             rawUri = draft.videoUriString,
             targetName = "${draft.id}_video.mp4"
         )
         val persistedCoverUri = if (draft.coverUriString.isNotBlank()) {
             copyUriToPersistentDraftFile(
-                context = context,
+                context = appCtx,
                 rawUri = draft.coverUriString,
                 targetName = "${draft.id}_cover.jpg"
             )
@@ -124,44 +147,48 @@ object DraftsStore {
             videoUriString = persistedVideoUri,
             coverUriString = persistedCoverUri
         )
-        val existing = getDrafts(context, uid)
+        val existing = getDrafts(appCtx, uid)
         val updated = (listOf(storedDraft) + existing.filter { it.id != storedDraft.id }).take(20)
-        persist(context, uid, updated)
+        persist(appCtx, uid, updated)
         return updated
     }
 
     fun deleteDraft(context: Context, uid: String, draftId: String): List<VideoDraft> {
-        val current = getDrafts(context, uid)
+        val appCtx = context.applicationContext ?: context
+        val current = getDrafts(appCtx, uid)
         val removed = current.filter { it.id == draftId }
         val updated = current.filter { it.id != draftId }
-        persist(context, uid, updated)
+        persist(appCtx, uid, updated)
         removed.forEach { d ->
-            deleteManagedFileIfUnused(context, d.videoUriString, updated)
-            deleteManagedFileIfUnused(context, d.coverUriString, updated)
+            deleteManagedFileIfUnused(appCtx, d.videoUriString, updated)
+            deleteManagedFileIfUnused(appCtx, d.coverUriString, updated)
         }
         return updated
     }
 
     private fun persist(context: Context, uid: String, drafts: List<VideoDraft>) {
-        val arr = JSONArray()
-        drafts.forEach { d ->
-            arr.put(
-                JSONObject().apply {
-                    put("id", d.id)
-                    put("videoUriString", d.videoUriString)
-                    put("caption", d.caption)
-                    put("category", d.category)
-                    put("locationTag", d.locationTag)
-                    put("soundName", d.soundName)
-                    put("filterName", d.filterName)
-                    put("coverUriString", d.coverUriString)
-                    put("savedAtMillis", d.savedAtMillis)
-                }
-            )
+        runCatching {
+            val arr = JSONArray()
+            drafts.forEach { d ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", d.id)
+                        put("videoUriString", d.videoUriString)
+                        put("caption", d.caption)
+                        put("category", d.category)
+                        put("locationTag", d.locationTag)
+                        put("soundName", d.soundName)
+                        put("filterName", d.filterName)
+                        put("coverUriString", d.coverUriString)
+                        put("savedAtMillis", d.savedAtMillis)
+                    }
+                )
+            }
+            (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(keyForUser(uid), arr.toString())
+                .apply()
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(keyForUser(uid), arr.toString())
-            .apply()
     }
 }

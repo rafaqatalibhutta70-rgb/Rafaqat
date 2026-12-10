@@ -14,18 +14,23 @@ object SavedAccountsStore {
     private const val KEY_PENDING_INVITE_CODE = "vibza_pending_invite_code"
 
     fun getOrCreateInstallDeviceId(context: Context): String {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val existing = prefs.getString(KEY_INSTALL_DEVICE_ID, null)?.trim()
-        if (!existing.isNullOrBlank()) return existing
-        val created = "vbz_dev_${UUID.randomUUID().toString().replace("-", "").take(20)}"
-        prefs.edit().putString(KEY_INSTALL_DEVICE_ID, created).apply()
-        return created
+        return try {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_INSTALL_DEVICE_ID, null)?.trim()
+            if (!existing.isNullOrBlank()) return existing
+            val created = "vbz_dev_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+            prefs.edit().putString(KEY_INSTALL_DEVICE_ID, created).apply()
+            created
+        } catch (_: Throwable) {
+            "vbz_dev_fallback"
+        }
     }
 
     fun getSavedAccounts(context: Context): List<SavedAccountEntry> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_ACCOUNTS_JSON, null) ?: return emptyList()
+        val appCtx = context.applicationContext ?: context
         return try {
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_ACCOUNTS_JSON, null) ?: return emptyList()
             val arr = JSONArray(raw)
             val result = mutableListOf<SavedAccountEntry>()
             for (i in 0 until arr.length()) {
@@ -44,73 +49,95 @@ object SavedAccountsStore {
                 )
             }
             result.sortedByDescending { it.lastUsedAt }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            runCatching {
+                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_ACCOUNTS_JSON)
+                    .apply()
+            }
             emptyList()
         }
     }
 
     fun saveAccount(context: Context, user: RafaqatUser) {
         if (user.uid.isBlank()) return
-        val existing = getSavedAccounts(context).filterNot { it.uid == user.uid }
-        val updatedEntry = SavedAccountEntry(
-            uid = user.uid,
-            displayName = user.displayName.ifBlank { user.googleAccountName.ifBlank { user.name.ifBlank { "Creator" } } },
-            username = user.username,
-            email = user.email,
-            photoUrl = user.photoUrl.ifBlank { user.avatarUrl },
-            lastUsedAt = System.currentTimeMillis()
-        )
-        persistList(context, (listOf(updatedEntry) + existing).take(6))
+        runCatching {
+            val existing = getSavedAccounts(context).filterNot { it.uid == user.uid }
+            val updatedEntry = SavedAccountEntry(
+                uid = user.uid,
+                displayName = user.displayName.ifBlank { user.googleAccountName.ifBlank { user.name.ifBlank { "Creator" } } },
+                username = user.username,
+                email = user.email,
+                photoUrl = user.photoUrl.ifBlank { user.avatarUrl },
+                lastUsedAt = System.currentTimeMillis()
+            )
+            persistList(context, (listOf(updatedEntry) + existing).take(6))
+        }
     }
 
     fun removeAccount(context: Context, uid: String) {
         if (uid.isBlank()) return
-        val filtered = getSavedAccounts(context).filterNot { it.uid == uid }
-        persistList(context, filtered)
+        runCatching {
+            val filtered = getSavedAccounts(context).filterNot { it.uid == uid }
+            persistList(context, filtered)
+        }
     }
 
     private fun persistList(context: Context, list: List<SavedAccountEntry>) {
-        val arr = JSONArray()
-        for (item in list) {
-            arr.put(
-                JSONObject().apply {
-                    put("uid", item.uid)
-                    put("displayName", item.displayName)
-                    put("username", item.username)
-                    put("email", item.email)
-                    put("photoUrl", item.photoUrl)
-                    put("lastUsedAt", item.lastUsedAt)
-                }
-            )
+        runCatching {
+            val arr = JSONArray()
+            for (item in list) {
+                arr.put(
+                    JSONObject().apply {
+                        put("uid", item.uid)
+                        put("displayName", item.displayName)
+                        put("username", item.username)
+                        put("email", item.email)
+                        put("photoUrl", item.photoUrl)
+                        put("lastUsedAt", item.lastUsedAt)
+                    }
+                )
+            }
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(KEY_ACCOUNTS_JSON, arr.toString()).apply()
         }
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_ACCOUNTS_JSON, arr.toString()).apply()
     }
 
     fun setPendingInviteCode(context: Context, code: String) {
         val clean = code.trim().uppercase()
         if (clean.isBlank()) return
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_PENDING_INVITE_CODE, clean).apply()
+        runCatching {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(KEY_PENDING_INVITE_CODE, clean).apply()
+        }
     }
 
     fun getPendingInviteCode(context: Context): String {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_PENDING_INVITE_CODE, "")?.trim().orEmpty()
+        return runCatching {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getString(KEY_PENDING_INVITE_CODE, "")?.trim().orEmpty()
+        }.getOrDefault("")
     }
 
     fun clearPendingInviteCode(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove(KEY_PENDING_INVITE_CODE).apply()
+        runCatching {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().remove(KEY_PENDING_INVITE_CODE).apply()
+        }
     }
 
     fun isInstallReferrerChecked(context: Context): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean("vibza_install_referrer_checked_v1", false)
+        return runCatching {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getBoolean("vibza_install_referrer_checked_v1", false)
+        }.getOrDefault(false)
     }
 
     fun markInstallReferrerChecked(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("vibza_install_referrer_checked_v1", true).apply()
+        runCatching {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("vibza_install_referrer_checked_v1", true).apply()
+        }
     }
 }

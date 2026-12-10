@@ -8,6 +8,8 @@ import android.util.Log
 import android.widget.Toast
 import com.rafaqat.tok.BuildConfig
 import com.rafaqat.tok.data.model.RemoteAppConfig
+import com.rafaqat.tok.safety.AppSafety
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -111,6 +113,8 @@ object AppUpdateChecker {
                 }
             }
             null
+        } catch (c: CancellationException) {
+            throw c
         } catch (t: Throwable) {
             Log.d(TAG, "APKPure update check skipped: ${t.message}")
             null
@@ -119,20 +123,6 @@ object AppUpdateChecker {
 
     fun openUpdateUrl(context: Context, url: String) {
         val cleanUrl = url.trim().ifBlank { PlayStoreLinkHelper.APP_STORE_URL }
-        val normalized = if (cleanUrl.startsWith("http://", ignoreCase = true) ||
-            cleanUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            cleanUrl
-        } else {
-            "https://$cleanUrl"
-        }
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(context, "Could not open update page.", Toast.LENGTH_SHORT).show()
-        }
+        AppSafety.safeOpenUrl(context, cleanUrl, "Could not open update page.")
     }
 }

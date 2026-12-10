@@ -70,19 +70,40 @@ object AdMobManager {
     @Volatile private var preloadedStartIoNative: NativeAdDetails? = null
     @Volatile private var isStartIoNativeLoading = false
 
-    private const val STARTIO_FAIL_COOLDOWN_MS = 60_000L
+    private const val STARTIO_FAIL_COOLDOWN_MS = 120_000L
+    private const val STARTIO_MIN_ATTEMPT_INTERVAL_MS = 15_000L
+    private const val AD_LOAD_TIMEOUT_MS = 20_000L
+    @Volatile private var adMobNativeLoadSeq = 0L
+    @Volatile private var startIoNativeLoadSeq = 0L
+    @Volatile private var interstitialLoadSeq = 0L
+    @Volatile private var rewardedLoadSeq = 0L
+    @Volatile private var rewardedInterstitialLoadSeq = 0L
+    @Volatile private var startIoVideoLoadSeq = 0L
+    @Volatile private var startIoInterstitialLoadSeq = 0L
+    @Volatile private var startIoRewardedLoadSeq = 0L
+
     @Volatile private var lastStartIoVideoFailAt = 0L
     @Volatile private var lastStartIoInterstitialFailAt = 0L
     @Volatile private var lastStartIoRewardedFailAt = 0L
     @Volatile private var lastStartIoNativeFailAt = 0L
+    @Volatile private var lastStartIoNativeAttemptAt = 0L
     @Volatile private var lastStartIoBannerFailAt = 0L
+    @Volatile private var lastStartIoBannerAttemptAt = 0L
+    private val pendingStartIoNativeCallbacks = mutableListOf<(NativeAdDetails?) -> Unit>()
 
     private fun isCooldownActive(lastFailAt: Long): Boolean {
         return lastFailAt > 0L && (System.currentTimeMillis() - lastFailAt) < STARTIO_FAIL_COOLDOWN_MS
     }
 
+    private fun isAttemptTooRecent(lastAttemptAt: Long): Boolean {
+        return lastAttemptAt > 0L && (System.currentTimeMillis() - lastAttemptAt) < STARTIO_MIN_ATTEMPT_INTERVAL_MS
+    }
+
     fun canRequestStartIoNative(): Boolean {
-        return !isRobolectricRuntime() && startIoInitialized && !isCooldownActive(lastStartIoNativeFailAt)
+        return !isRobolectricRuntime() &&
+            startIoInitialized &&
+            !isCooldownActive(lastStartIoNativeFailAt) &&
+            !isAttemptTooRecent(lastStartIoNativeAttemptAt)
     }
 
     fun recordStartIoNativeFailure() {
@@ -90,7 +111,17 @@ object AdMobManager {
     }
 
     fun canRequestStartIoBanner(): Boolean {
-        return !isRobolectricRuntime() && startIoInitialized && !isCooldownActive(lastStartIoBannerFailAt)
+        return !isRobolectricRuntime() &&
+            startIoInitialized &&
+            !isCooldownActive(lastStartIoBannerFailAt) &&
+            !isAttemptTooRecent(lastStartIoBannerAttemptAt)
+    }
+
+    @Synchronized
+    fun tryAcquireStartIoBannerSlot(): Boolean {
+        if (!canRequestStartIoBanner()) return false
+        lastStartIoBannerAttemptAt = System.currentTimeMillis()
+        return true
     }
 
     fun recordStartIoBannerFailure() {
@@ -126,7 +157,6 @@ object AdMobManager {
         } else if (startIoInitialized) {
             runOnMainThread {
                 preloadStartIoVideo(activity)
-                preloadStartIoNative(activity)
             }
         }
     }
@@ -218,6 +248,12 @@ object AdMobManager {
         runOnMainThread {
             if (preloadedAdMobNative != null || isAdMobNativeLoading) return@runOnMainThread
             isAdMobNativeLoading = true
+            val seq = ++adMobNativeLoadSeq
+            mainHandler.postDelayed({
+                if (isAdMobNativeLoading && adMobNativeLoadSeq == seq) {
+                    isAdMobNativeLoading = false
+                }
+            }, AD_LOAD_TIMEOUT_MS)
             try {
                 val videoOptions = VideoOptions.Builder()
                     .setStartMuted(false)
@@ -250,14 +286,155 @@ object AdMobManager {
         }
     }
 
+    fun requestStartIoNative(
+        context: Context,
+        primaryImageSize: Int = 4,
+        onResult: (NativeAdDetails?) -> Unit
+    ) {
+        if (isRobolectricRuntime() || !startIoInitialized) {
+            runOnMainThread { onResult(null) }
+            return
+        }
+        val appContext = context.applicationContext
+        val seq = synchronized(this) {
+            val cached = preloadedStartIoNative
+            if (cached != null) {
+                preloadedStartIoNative = null
+                runOnMainThread { onResult(cached) }
+                return
+            }
+            if (isStartIoNativeLoading) {
+                pendingStartIoNativeCallbacks.add(onResult)
+                return
+            }
+            if (isCooldownActive(lastStartIoNativeFailAt) || isAttemptTooRecent(lastStartIoNativeAttemptAt)) {
+                null
+            } else {
+                isStartIoNativeLoading = true
+                lastStartIoNativeAttemptAt = System.currentTimeMillis()
+                pendingStartIoNativeCallbacks.add(onResult)
+                ++startIoNativeLoadSeq
+            }
+        }
+
+        if (seq == null) {
+            runOnMainThread { onResult(null) }
+            return
+        }
+
+        mainHandler.postDelayed({
+            val timedOutCallbacks = synchronized(this@AdMobManager) {
+                if (isStartIoNativeLoading && startIoNativeLoadSeq == seq) {
+                    isStartIoNativeLoading = false
+                    recordStartIoNativeFailure()
+                    pendingStartIoNativeCallbacks.toList().also {
+                        pendingStartIoNativeCallbacks.clear()
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+            if (timedOutCallbacks.isNotEmpty()) {
+                runOnMainThread { timedOutCallbacks.forEach { cb -> runCatching { cb(null) } } }
+            }
+        }, AD_LOAD_TIMEOUT_MS)
+
+        runOnMainThread {
+            try {
+                val nativeAd = StartAppNativeAd(appContext)
+                val prefs = NativeAdPreferences().apply {
+                    adsNumber = 1
+                    isAutoBitmapDownload = true
+                    this.primaryImageSize = primaryImageSize
+                }
+                nativeAd.loadAd(prefs, object : AdEventListener {
+                    override fun onReceiveAd(loaded: Ad) {
+                        val details = nativeAd.nativeAds?.firstOrNull()
+                        val callbacks = synchronized(this@AdMobManager) {
+                            if (startIoNativeLoadSeq != seq) return
+                            isStartIoNativeLoading = false
+                            if (details != null) {
+                                lastStartIoNativeFailAt = 0L
+                            } else {
+                                recordStartIoNativeFailure()
+                            }
+                            pendingStartIoNativeCallbacks.toList().also {
+                                pendingStartIoNativeCallbacks.clear()
+                            }
+                        }
+                        runOnMainThread {
+                            if (callbacks.isEmpty()) {
+                                preloadedStartIoNative = details
+                            } else {
+                                callbacks.forEachIndexed { idx, cb ->
+                                    runCatching { cb(if (idx == 0) details else null) }
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onFailedToReceiveAd(failed: Ad?) {
+                        val callbacks = synchronized(this@AdMobManager) {
+                            if (startIoNativeLoadSeq != seq) return
+                            isStartIoNativeLoading = false
+                            recordStartIoNativeFailure()
+                            pendingStartIoNativeCallbacks.toList().also {
+                                pendingStartIoNativeCallbacks.clear()
+                            }
+                        }
+                        runOnMainThread {
+                            callbacks.forEach { cb -> runCatching { cb(null) } }
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                val callbacks = synchronized(this@AdMobManager) {
+                    if (startIoNativeLoadSeq != seq) return@synchronized emptyList()
+                    isStartIoNativeLoading = false
+                    recordStartIoNativeFailure()
+                    pendingStartIoNativeCallbacks.toList().also {
+                        pendingStartIoNativeCallbacks.clear()
+                    }
+                }
+                Log.w(TAG, "Start.io native load failed", t)
+                runOnMainThread {
+                    callbacks.forEach { cb -> runCatching { cb(null) } }
+                }
+            }
+        }
+    }
+
     fun preloadStartIoNative(context: Context) {
         if (!canRequestStartIoNative()) return
         val appContext = context.applicationContext
-        runOnMainThread {
-            if (preloadedStartIoNative != null || isStartIoNativeLoading || isCooldownActive(lastStartIoNativeFailAt)) {
-                return@runOnMainThread
+        val seq = synchronized(this) {
+            if (preloadedStartIoNative != null || isStartIoNativeLoading || !canRequestStartIoNative()) {
+                null
+            } else {
+                isStartIoNativeLoading = true
+                lastStartIoNativeAttemptAt = System.currentTimeMillis()
+                ++startIoNativeLoadSeq
             }
-            isStartIoNativeLoading = true
+        } ?: return
+
+        mainHandler.postDelayed({
+            val timedOutCallbacks = synchronized(this@AdMobManager) {
+                if (isStartIoNativeLoading && startIoNativeLoadSeq == seq) {
+                    isStartIoNativeLoading = false
+                    recordStartIoNativeFailure()
+                    pendingStartIoNativeCallbacks.toList().also {
+                        pendingStartIoNativeCallbacks.clear()
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+            if (timedOutCallbacks.isNotEmpty()) {
+                runOnMainThread { timedOutCallbacks.forEach { cb -> runCatching { cb(null) } } }
+            }
+        }, AD_LOAD_TIMEOUT_MS)
+
+        runOnMainThread {
             try {
                 val nativeAd = StartAppNativeAd(appContext)
                 val prefs = NativeAdPreferences().apply {
@@ -267,24 +444,57 @@ object AdMobManager {
                 }
                 nativeAd.loadAd(prefs, object : AdEventListener {
                     override fun onReceiveAd(loaded: Ad) {
-                        runOnMainThread {
+                        val details = nativeAd.nativeAds?.firstOrNull()
+                        val callbacks = synchronized(this@AdMobManager) {
+                            if (startIoNativeLoadSeq != seq) return
                             isStartIoNativeLoading = false
-                            lastStartIoNativeFailAt = 0L
-                            preloadedStartIoNative = nativeAd.nativeAds?.firstOrNull()
+                            if (details != null) {
+                                lastStartIoNativeFailAt = 0L
+                            } else {
+                                recordStartIoNativeFailure()
+                            }
+                            pendingStartIoNativeCallbacks.toList().also {
+                                pendingStartIoNativeCallbacks.clear()
+                            }
+                        }
+                        runOnMainThread {
+                            if (callbacks.isEmpty()) {
+                                preloadedStartIoNative = details
+                            } else {
+                                callbacks.forEachIndexed { idx, cb ->
+                                    runCatching { cb(if (idx == 0) details else null) }
+                                }
+                            }
                         }
                     }
 
                     override fun onFailedToReceiveAd(failed: Ad?) {
-                        runOnMainThread {
+                        val callbacks = synchronized(this@AdMobManager) {
+                            if (startIoNativeLoadSeq != seq) return
                             isStartIoNativeLoading = false
                             recordStartIoNativeFailure()
+                            pendingStartIoNativeCallbacks.toList().also {
+                                pendingStartIoNativeCallbacks.clear()
+                            }
+                        }
+                        runOnMainThread {
+                            callbacks.forEach { cb -> runCatching { cb(null) } }
                         }
                     }
                 })
             } catch (t: Throwable) {
-                isStartIoNativeLoading = false
-                recordStartIoNativeFailure()
+                val callbacks = synchronized(this@AdMobManager) {
+                    if (startIoNativeLoadSeq != seq) return@synchronized emptyList()
+                    isStartIoNativeLoading = false
+                    recordStartIoNativeFailure()
+                    pendingStartIoNativeCallbacks.toList().also {
+                        pendingStartIoNativeCallbacks.clear()
+                    }
+                }
                 Log.w(TAG, "Preload Start.io native failed", t)
+                runOnMainThread {
+                    callbacks.forEach { cb -> runCatching { cb(null) } }
+                }
             }
         }
     }
@@ -305,9 +515,9 @@ object AdMobManager {
         val ready = preloadedStartIoNative
         if (ready != null) {
             preloadedStartIoNative = null
+            val appContext = context.applicationContext
+            mainHandler.post { preloadStartIoNative(appContext) }
         }
-        val appContext = context.applicationContext
-        mainHandler.post { preloadStartIoNative(appContext) }
         return ready
     }
 
@@ -319,12 +529,19 @@ object AdMobManager {
                 ?: return@runOnMainThread
             if (isStartIoVideoReady || isStartIoVideoLoading || isCooldownActive(lastStartIoVideoFailAt)) return@runOnMainThread
             isStartIoVideoLoading = true
+            val seq = ++startIoVideoLoadSeq
+            mainHandler.postDelayed({
+                if (isStartIoVideoLoading && startIoVideoLoadSeq == seq) {
+                    isStartIoVideoLoading = false
+                }
+            }, AD_LOAD_TIMEOUT_MS)
             try {
                 val ad = StartAppAd(activity)
                 startIoVideoAd = ad
                 ad.loadAd(StartAppAd.AdMode.VIDEO, object : AdEventListener {
                     override fun onReceiveAd(loadedAd: Ad) {
                         runOnMainThread {
+                            if (startIoVideoLoadSeq != seq) return@runOnMainThread
                             isStartIoVideoLoading = false
                             isStartIoVideoReady = true
                             lastStartIoVideoFailAt = 0L
@@ -333,6 +550,7 @@ object AdMobManager {
 
                     override fun onFailedToReceiveAd(failedAd: Ad?) {
                         runOnMainThread {
+                            if (startIoVideoLoadSeq != seq) return@runOnMainThread
                             isStartIoVideoLoading = false
                             isStartIoVideoReady = false
                             lastStartIoVideoFailAt = System.currentTimeMillis()
@@ -356,12 +574,19 @@ object AdMobManager {
                 ?: return@runOnMainThread
             if (isStartIoInterstitialReady || isStartIoInterstitialLoading || isCooldownActive(lastStartIoInterstitialFailAt)) return@runOnMainThread
             isStartIoInterstitialLoading = true
+            val seq = ++startIoInterstitialLoadSeq
+            mainHandler.postDelayed({
+                if (isStartIoInterstitialLoading && startIoInterstitialLoadSeq == seq) {
+                    isStartIoInterstitialLoading = false
+                }
+            }, AD_LOAD_TIMEOUT_MS)
             try {
                 val ad = StartAppAd(activity)
                 startIoInterstitial = ad
                 ad.loadAd(StartAppAd.AdMode.AUTOMATIC, object : AdEventListener {
                     override fun onReceiveAd(loadedAd: Ad) {
                         runOnMainThread {
+                            if (startIoInterstitialLoadSeq != seq) return@runOnMainThread
                             isStartIoInterstitialLoading = false
                             isStartIoInterstitialReady = true
                             lastStartIoInterstitialFailAt = 0L
@@ -370,6 +595,7 @@ object AdMobManager {
 
                     override fun onFailedToReceiveAd(failedAd: Ad?) {
                         runOnMainThread {
+                            if (startIoInterstitialLoadSeq != seq) return@runOnMainThread
                             isStartIoInterstitialLoading = false
                             isStartIoInterstitialReady = false
                             lastStartIoInterstitialFailAt = System.currentTimeMillis()
@@ -393,12 +619,19 @@ object AdMobManager {
                 ?: return@runOnMainThread
             if (isStartIoRewardedReady || isStartIoRewardedLoading || isCooldownActive(lastStartIoRewardedFailAt)) return@runOnMainThread
             isStartIoRewardedLoading = true
+            val seq = ++startIoRewardedLoadSeq
+            mainHandler.postDelayed({
+                if (isStartIoRewardedLoading && startIoRewardedLoadSeq == seq) {
+                    isStartIoRewardedLoading = false
+                }
+            }, AD_LOAD_TIMEOUT_MS)
             try {
                 val ad = StartAppAd(activity)
                 startIoRewarded = ad
                 ad.loadAd(StartAppAd.AdMode.REWARDED_VIDEO, object : AdEventListener {
                     override fun onReceiveAd(loadedAd: Ad) {
                         runOnMainThread {
+                            if (startIoRewardedLoadSeq != seq) return@runOnMainThread
                             isStartIoRewardedLoading = false
                             isStartIoRewardedReady = true
                             lastStartIoRewardedFailAt = 0L
@@ -407,6 +640,7 @@ object AdMobManager {
 
                     override fun onFailedToReceiveAd(failedAd: Ad?) {
                         runOnMainThread {
+                            if (startIoRewardedLoadSeq != seq) return@runOnMainThread
                             isStartIoRewardedLoading = false
                             isStartIoRewardedReady = false
                             lastStartIoRewardedFailAt = System.currentTimeMillis()
@@ -431,6 +665,12 @@ object AdMobManager {
             }
             if (interstitialAd != null || isInterstitialLoading) return@runOnMainThread
             isInterstitialLoading = true
+            val seq = ++interstitialLoadSeq
+            mainHandler.postDelayed({
+                if (isInterstitialLoading && interstitialLoadSeq == seq) {
+                    isInterstitialLoading = false
+                }
+            }, AD_LOAD_TIMEOUT_MS)
             try {
                 InterstitialAd.load(
                     appContext,
@@ -685,6 +925,12 @@ object AdMobManager {
             }
             if (rewardedAd == null && !isRewardedLoading) {
                 isRewardedLoading = true
+                val rSeq = ++rewardedLoadSeq
+                mainHandler.postDelayed({
+                    if (isRewardedLoading && rewardedLoadSeq == rSeq) {
+                        isRewardedLoading = false
+                    }
+                }, AD_LOAD_TIMEOUT_MS)
                 try {
                     RewardedAd.load(
                         appContext,
@@ -710,6 +956,12 @@ object AdMobManager {
             }
             if (rewardedInterstitialAd == null && !isRewardedInterstitialLoading) {
                 isRewardedInterstitialLoading = true
+                val riSeq = ++rewardedInterstitialLoadSeq
+                mainHandler.postDelayed({
+                    if (isRewardedInterstitialLoading && rewardedInterstitialLoadSeq == riSeq) {
+                        isRewardedInterstitialLoading = false
+                    }
+                }, AD_LOAD_TIMEOUT_MS)
                 try {
                     RewardedInterstitialAd.load(
                         appContext,
@@ -841,28 +1093,40 @@ object AdMobManager {
             tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable)
             return
         }
+        val settled = AtomicBoolean(false)
+        mainHandler.postDelayed({
+            if (settled.compareAndSet(false, true)) {
+                tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable)
+            }
+        }, 12_000L)
         try {
             val onDemandStartIo = StartAppAd(activity)
             onDemandStartIo.loadAd(StartAppAd.AdMode.REWARDED_VIDEO, object : AdEventListener {
                 override fun onReceiveAd(loadedAd: Ad) {
+                    if (!settled.compareAndSet(false, true)) return
                     runOnMainThread {
-                        if (activity.isFinishing || activity.isDestroyed) return@runOnMainThread
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            onUnavailable("Please return to the app to watch the ad.")
+                            return@runOnMainThread
+                        }
                         onDemandStartIo.setVideoListener(object : VideoListener {
                             override fun onVideoCompleted() {
                                 runOnMainThread { onRewardEarned() }
                             }
                         })
-                        val shown = onDemandStartIo.showAd(object : AdDisplayListener {
-                            override fun adHidden(ad: Ad) {
-                                preloadStartIoRewarded(currentValidActivity())
-                            }
+                        val shown = runCatching {
+                            onDemandStartIo.showAd(object : AdDisplayListener {
+                                override fun adHidden(ad: Ad) {
+                                    preloadStartIoRewarded(currentValidActivity())
+                                }
 
-                            override fun adDisplayed(ad: Ad) {}
-                            override fun adClicked(ad: Ad) {}
-                            override fun adNotDisplayed(ad: Ad) {
-                                runOnMainThread { tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable) }
-                            }
-                        })
+                                override fun adDisplayed(ad: Ad) {}
+                                override fun adClicked(ad: Ad) {}
+                                override fun adNotDisplayed(ad: Ad) {
+                                    runOnMainThread { tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable) }
+                                }
+                            })
+                        }.getOrDefault(false)
                         if (!shown) {
                             tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable)
                         }
@@ -870,12 +1134,15 @@ object AdMobManager {
                 }
 
                 override fun onFailedToReceiveAd(failedAd: Ad?) {
+                    if (!settled.compareAndSet(false, true)) return
                     preloadStartIoRewarded(currentValidActivity())
                     runOnMainThread { tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable) }
                 }
             })
         } catch (_: Throwable) {
-            tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable)
+            if (settled.compareAndSet(false, true)) {
+                tryAdMobRewardedOnDemand(activity, onRewardEarned, onUnavailable)
+            }
         }
     }
 
@@ -893,10 +1160,18 @@ object AdMobManager {
                 object : RewardedAdLoadCallback() {
                     override fun onAdLoaded(ad: RewardedAd) {
                         runOnMainThread {
-                            if (activity.isFinishing || activity.isDestroyed) return@runOnMainThread
+                            if (activity.isFinishing || activity.isDestroyed) {
+                                onUnavailable("Please return to the app to watch the ad.")
+                                return@runOnMainThread
+                            }
                             ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                                 override fun onAdDismissedFullScreenContent() {
                                     preloadRewarded(currentValidActivity() ?: appContext)
+                                }
+
+                                override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                                    preloadRewarded(currentValidActivity() ?: appContext)
+                                    onUnavailable("Ad is preparing. Please try again shortly.")
                                 }
                             }
                             runCatching {
@@ -916,7 +1191,9 @@ object AdMobManager {
                 }
             )
         } catch (_: Throwable) {
-            onUnavailable("Ad is preparing. Please try again shortly.")
+            runOnMainThread {
+                onUnavailable("Ad is preparing. Please try again shortly.")
+            }
         }
     }
 }

@@ -62,7 +62,7 @@ fun GoogleAccountDialog(
 
     LaunchedEffect(userProfile.uid, userProfile.displayName, userProfile.email, userProfile.photoUrl) {
         if (userProfile.uid.isNotBlank()) {
-            SavedAccountsStore.saveAccount(context, userProfile)
+            runCatching { SavedAccountsStore.saveAccount(context, userProfile) }
         }
     }
 
@@ -198,7 +198,7 @@ fun GoogleAccountDialog(
 
                 Button(
                     onClick = {
-                        onSyncCloud()
+                        runCatching { onSyncCloud() }
                         onDismiss()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AuroraEmerald),

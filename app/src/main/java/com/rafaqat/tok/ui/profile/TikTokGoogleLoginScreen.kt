@@ -1,8 +1,6 @@
 package com.rafaqat.tok.ui.profile
 
-import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -38,8 +36,11 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.AuthCredential
 import com.google.firebase.auth.GoogleAuthProvider
 import com.rafaqat.tok.R
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.theme.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 fun launchRealGoogleSignIn(
@@ -67,8 +68,10 @@ fun launchRealGoogleSignIn(
             if (clearPreviousStateFirst) {
                 try {
                     credentialManager.clearCredentialState(ClearCredentialStateRequest())
-                } catch (e: Exception) {
-                    Log.w("GoogleAuth", "Could not clear credential state: ${e.message}")
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    Log.w("GoogleAuth", "Could not clear credential state: ${t.message}")
                 }
             }
 
@@ -79,7 +82,9 @@ fun launchRealGoogleSignIn(
                 .addCredentialOption(signInWithGoogleOption)
                 .build()
 
-            val activityContext = context.findActivity() ?: context
+            val activityContext = AppSafety.findActivity(context)
+                ?.takeIf { AppSafety.isActivityAlive(it) }
+                ?: context
             val result = credentialManager.getCredential(activityContext, request)
             val credential = result.credential
 
@@ -94,6 +99,9 @@ fun launchRealGoogleSignIn(
                 onLoadingChanged(false)
                 onError("Unsupported Google credential returned.")
             }
+        } catch (c: CancellationException) {
+            onLoadingChanged(false)
+            throw c
         } catch (e: GetCredentialCancellationException) {
             Log.w("GoogleAuth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
             onLoadingChanged(false)
@@ -106,10 +114,10 @@ fun launchRealGoogleSignIn(
             Log.e("GoogleAuth", "Credential Manager error: ${e.type} - ${e.message}", e)
             onLoadingChanged(false)
             onError("Google Sign-In error: ${e.localizedMessage ?: e.type}")
-        } catch (e: Exception) {
-            Log.e("GoogleAuth", "Unexpected Google Sign-In failure", e)
+        } catch (t: Throwable) {
+            Log.e("GoogleAuth", "Unexpected Google Sign-In failure", t)
             onLoadingChanged(false)
-            onError("Google Sign-In failed: ${e.localizedMessage ?: "Unknown error"}")
+            onError("Google Sign-In failed: ${t.localizedMessage ?: "Unknown error"}")
         }
     }
 }
@@ -122,6 +130,13 @@ fun TikTokGoogleLoginScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isLoading) {
+        if (isLoading) {
+            delay(60_000L)
+            isLoading = false
+        }
+    }
 
     Box(
         modifier = modifier
@@ -227,7 +242,7 @@ fun TikTokGoogleLoginScreen(
                                     onGoogleCredential(credential)
                                 },
                                 onError = { msg ->
-                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    AppSafety.safeToast(context, msg, Toast.LENGTH_LONG)
                                 }
                             )
                         }
@@ -318,10 +333,4 @@ private fun FeatureRow(text: String) {
             fontWeight = FontWeight.Medium
         )
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }

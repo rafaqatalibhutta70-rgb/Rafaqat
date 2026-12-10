@@ -89,6 +89,7 @@ import com.rafaqat.tok.data.model.ChatThread
 import com.rafaqat.tok.data.model.DirectMessage
 import com.rafaqat.tok.data.model.NotificationEvent
 import com.rafaqat.tok.data.model.RafaqatUser
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.components.InlineSponsoredAdCard
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
 import com.rafaqat.tok.ui.theme.AuroraCardSurface
@@ -177,7 +178,7 @@ fun TikTokInboxScreen(
     LaunchedEffect(selectedTab, notifications.size, isUserLoggedIn) {
         if (isUserLoggedIn && selectedTab == 0 && notifications.any { !it.read }) {
             delay(1500L)
-            onMarkNotificationsRead()
+            runCatching { onMarkNotificationsRead() }
         }
     }
 
@@ -386,10 +387,10 @@ fun TikTokInboxScreen(
                         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = notifEntries,
-                            key = { it.entryKey }
-                        ) { entry ->
+                            key = { idx, entry -> "${idx}_${entry.entryKey}" }
+                        ) { _, entry ->
                             when (entry) {
                                 is InboxNotifEntry.AdSlot -> {
                                     InlineSponsoredAdCard(
@@ -448,10 +449,10 @@ fun TikTokInboxScreen(
                         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = chatEntries,
-                            key = { it.entryKey }
-                        ) { entry ->
+                            key = { idx, entry -> "${idx}_${entry.entryKey}" }
+                        ) { _, entry ->
                             when (entry) {
                                 is InboxChatEntry.AdSlot -> {
                                     InlineSponsoredAdCard(
@@ -609,7 +610,7 @@ fun TikTokInboxScreen(
             onSend = { text, onDone ->
                 onSendDirectMessage(peerUid, text) { result ->
                     result.onFailure { err ->
-                        Toast.makeText(context, err.message ?: "Could not send message", Toast.LENGTH_SHORT).show()
+                        AppSafety.safeToast(context, err.message ?: "Could not send message", Toast.LENGTH_SHORT)
                     }
                     onDone()
                 }
@@ -793,6 +794,13 @@ private fun ChatConversationDialog(
     var draftText by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    LaunchedEffect(isSending) {
+        if (isSending) {
+            delay(20_000L)
+            isSending = false
+        }
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {

@@ -100,6 +100,7 @@ import com.rafaqat.tok.ads.AdMobManager
 import com.rafaqat.tok.config.AdMobConfig
 import com.rafaqat.tok.config.PlayStoreLinkHelper
 import com.rafaqat.tok.data.model.AdsConfig
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.feed.VideoPlayerSupport
 import kotlinx.coroutines.delay
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
@@ -211,29 +212,13 @@ fun resolveAdForSlot(adsConfig: AdsConfig, slotIndex: Int): ResolvedAdSlot {
 
 fun openAdLinkSafely(context: Context, ad: ResolvedAdSlot) {
     val rawUrl = ad.clickUrl.trim().ifBlank { PlayStoreLinkHelper.APP_STORE_URL }
-    val normalizedUrl = if (rawUrl.startsWith("http://", ignoreCase = true) ||
-        rawUrl.startsWith("https://", ignoreCase = true)
-    ) {
-        rawUrl
-    } else {
-        "https://$rawUrl"
-    }
-    try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    } catch (_: Exception) {
-        Toast.makeText(context, "Could not open link.", Toast.LENGTH_SHORT).show()
-    }
+    AppSafety.safeOpenUrl(context, rawUrl, "Could not open link.")
 }
 
 private val uiHandler = Handler(Looper.getMainLooper())
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> if (!isFinishing && !isDestroyed) this else null
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
+private fun Context.findActivity(): Activity? {
+    return AppSafety.findActivity(this)?.takeIf { AppSafety.isActivityAlive(it) }
 }
 
 private fun isRobolectricTest(): Boolean {
@@ -314,8 +299,8 @@ fun InlineSponsoredAdCard(
 
     val startIoContainer = remember(hostActivity, slotIndex, shouldTryStartIo, isStartIoSdkReady) {
         val activity = hostActivity
-        if (!shouldTryStartIo || !isStartIoSdkReady || !AdMobManager.canRequestStartIoBanner() || activity == null || isRobolectricTest()) {
-            if (shouldTryStartIo && isStartIoSdkReady && !AdMobManager.canRequestStartIoBanner()) {
+        if (!shouldTryStartIo || !isStartIoSdkReady || activity == null || isRobolectricTest() || !AdMobManager.tryAcquireStartIoBannerSlot()) {
+            if (shouldTryStartIo && isStartIoSdkReady) {
                 isStartIoFailed = true
             }
             null
@@ -573,33 +558,11 @@ fun InlineFollowAdCard(
 
         fun loadStartIoCompactNative() {
             if (disposed || startIoTriggered || isRobolectricTest() || loadedStartIoNative != null) return
-            if (!AdMobManager.canRequestStartIoNative()) {
-                startIoTriggered = true
-                return
-            }
             startIoTriggered = true
-            try {
-                val nativeAd = StartAppNativeAd(context.applicationContext)
-                val prefs = NativeAdPreferences().apply {
-                    adsNumber = 1
-                    isAutoBitmapDownload = true
-                    primaryImageSize = 3
+            AdMobManager.requestStartIoNative(context, primaryImageSize = 3) { details ->
+                if (!disposed && details != null) {
+                    loadedStartIoNative = details
                 }
-                nativeAd.loadAd(prefs, object : AdEventListener {
-                    override fun onReceiveAd(loaded: Ad) {
-                        uiHandler.post {
-                            if (!disposed) {
-                                loadedStartIoNative = nativeAd.nativeAds?.firstOrNull()
-                            }
-                        }
-                    }
-
-                    override fun onFailedToReceiveAd(failed: Ad?) {
-                        AdMobManager.recordStartIoNativeFailure()
-                    }
-                })
-            } catch (_: Throwable) {
-                AdMobManager.recordStartIoNativeFailure()
             }
         }
 
@@ -641,29 +604,13 @@ fun InlineFollowAdCard(
 
     LaunchedEffect(slotIndex, adsConfig.isEnabled, loadedAdMobNative, loadedStartIoNative, startIoTriggered) {
         if (adsConfig.isEnabled && !isRobolectricTest() && loadedAdMobNative == null && loadedStartIoNative == null && !startIoTriggered) {
-            delay(1000L)
-            if (loadedAdMobNative == null && loadedStartIoNative == null && !startIoTriggered && AdMobManager.canRequestStartIoNative()) {
+            delay(1500L)
+            if (loadedAdMobNative == null && loadedStartIoNative == null && !startIoTriggered) {
                 startIoTriggered = true
-                try {
-                    val nativeAd = StartAppNativeAd(context.applicationContext)
-                    val prefs = NativeAdPreferences().apply {
-                        adsNumber = 1
-                        isAutoBitmapDownload = true
-                        primaryImageSize = 3
+                AdMobManager.requestStartIoNative(context, primaryImageSize = 3) { details ->
+                    if (details != null) {
+                        loadedStartIoNative = details
                     }
-                    nativeAd.loadAd(prefs, object : AdEventListener {
-                        override fun onReceiveAd(loaded: Ad) {
-                            uiHandler.post {
-                                loadedStartIoNative = nativeAd.nativeAds?.firstOrNull()
-                            }
-                        }
-
-                        override fun onFailedToReceiveAd(failed: Ad?) {
-                            AdMobManager.recordStartIoNativeFailure()
-                        }
-                    })
-                } catch (_: Throwable) {
-                    AdMobManager.recordStartIoNativeFailure()
                 }
             }
         }
@@ -819,45 +766,14 @@ fun FeedSponsoredAdPage(
     var loadingTimedOut by remember(slotIndex, retryKey) { mutableStateOf(isRobolectricTest()) }
     var autoFullscreenTriggered by remember(slotIndex) { mutableStateOf(false) }
 
-    val triggerStartIoNative = remember(slotIndex, retryKey, context) {
+    val triggerStartIoNative = remember(slotIndex, retryKey, context, isActivePage) {
         {
-            if (!startIoNativeAttempted && !isRobolectricTest() && loadedStartIoNative == null) {
+            if (isActivePage && !startIoNativeAttempted && !isRobolectricTest() && loadedStartIoNative == null) {
                 startIoNativeAttempted = true
-                if (!AdMobManager.canRequestStartIoNative()) {
-                    tryAdMobMrec = true
-                    tryStartIoMrec = true
-                } else {
-                    try {
-                        val nativeAd = StartAppNativeAd(context.applicationContext)
-                        val prefs = NativeAdPreferences().apply {
-                            adsNumber = 1
-                            isAutoBitmapDownload = true
-                            primaryImageSize = 4
-                        }
-                        nativeAd.loadAd(prefs, object : AdEventListener {
-                            override fun onReceiveAd(loaded: Ad) {
-                                uiHandler.post {
-                                    val first = nativeAd.nativeAds?.firstOrNull()
-                                    if (first != null) {
-                                        loadedStartIoNative = first
-                                    } else {
-                                        AdMobManager.recordStartIoNativeFailure()
-                                        tryAdMobMrec = true
-                                        tryStartIoMrec = true
-                                    }
-                                }
-                            }
-
-                            override fun onFailedToReceiveAd(failed: Ad?) {
-                                AdMobManager.recordStartIoNativeFailure()
-                                uiHandler.post {
-                                    tryAdMobMrec = true
-                                    tryStartIoMrec = true
-                                }
-                            }
-                        })
-                    } catch (_: Throwable) {
-                        AdMobManager.recordStartIoNativeFailure()
+                AdMobManager.requestStartIoNative(context, primaryImageSize = 4) { details ->
+                    if (details != null) {
+                        loadedStartIoNative = details
+                    } else {
                         tryAdMobMrec = true
                         tryStartIoMrec = true
                     }
@@ -919,7 +835,7 @@ fun FeedSponsoredAdPage(
             loadingTimedOut = true
             return@LaunchedEffect
         }
-        if (loadedAdMobNative == null && loadedStartIoNative == null) {
+        if (isActivePage && loadedAdMobNative == null && loadedStartIoNative == null) {
             delay(500L)
             if (loadedAdMobNative == null && loadedStartIoNative == null) {
                 triggerStartIoNative()
@@ -1045,8 +961,8 @@ fun FeedSponsoredAdPage(
 
     val startIoMrecWrapper = remember(hostActivity, slotIndex, retryKey, tryStartIoMrec, isStartIoSdkReady) {
         val activity = hostActivity
-        if (!tryStartIoMrec || !isStartIoSdkReady || !AdMobManager.canRequestStartIoBanner() || activity == null || isRobolectricTest()) {
-            if (tryStartIoMrec && isStartIoSdkReady && !AdMobManager.canRequestStartIoBanner()) {
+        if (!tryStartIoMrec || !isStartIoSdkReady || activity == null || isRobolectricTest() || !AdMobManager.tryAcquireStartIoBannerSlot()) {
+            if (tryStartIoMrec && isStartIoSdkReady) {
                 isStartIoMrecFailed = true
             }
             null
@@ -1234,7 +1150,7 @@ fun FeedSponsoredAdPage(
                 if (sponsorPlayer != null) {
                     AndroidView(
                         factory = { ctx ->
-                            (LayoutInflater.from(ctx).inflate(R.layout.tiktok_player_view, null, false) as PlayerView).apply {
+                            AppSafety.createSafePlayerView(ctx).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -1243,12 +1159,14 @@ fun FeedSponsoredAdPage(
                             }
                         },
                         update = { view ->
-                            if (view.player !== sponsorPlayer) {
-                                view.player = sponsorPlayer
+                            runCatching {
+                                if (view.player !== sponsorPlayer) {
+                                    view.player = sponsorPlayer
+                                }
                             }
                         },
                         onRelease = { view ->
-                            view.player = null
+                            runCatching { view.player = null }
                         },
                         modifier = Modifier.fillMaxSize()
                     )

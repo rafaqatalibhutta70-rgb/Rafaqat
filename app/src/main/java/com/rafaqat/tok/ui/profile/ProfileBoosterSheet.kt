@@ -99,6 +99,13 @@ fun ProfileBoosterSheet(
         nowMillis = System.currentTimeMillis()
     }
 
+    LaunchedEffect(isActivating) {
+        if (isActivating) {
+            delay(20_000L)
+            isActivating = false
+        }
+    }
+
     val publicVideos = remember(userVideos) { userVideos.filter { !it.isPrivate } }
     val publicVideosCount = publicVideos.size
     val currentViews = remember(publicVideos) { publicVideos.sumOf { it.viewsCount } }
@@ -111,7 +118,7 @@ fun ProfileBoosterSheet(
 
     val coinsBalance = userProfile.coinsBalance
     val canAfford = coinsBalance >= RafaqatTokConfig.PROFILE_BOOSTER_COST_COINS
-    val coinsProgress = (coinsBalance.toFloat() / RafaqatTokConfig.PROFILE_BOOSTER_COST_COINS.toFloat()).coerceIn(0f, 1f)
+    val coinsProgress = (coinsBalance.toFloat() / RafaqatTokConfig.PROFILE_BOOSTER_COST_COINS.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -232,7 +239,7 @@ fun ProfileBoosterSheet(
                             Spacer(modifier = Modifier.height(10.dp))
 
                             if (isBoostActive) {
-                                val boostProgress = (1f - (remainingMillis.toFloat() / RafaqatTokConfig.PROFILE_BOOSTER_DURATION_MILLIS.toFloat()))
+                                val boostProgress = (1f - (remainingMillis.toFloat() / RafaqatTokConfig.PROFILE_BOOSTER_DURATION_MILLIS.coerceAtLeast(1L).toFloat()))
                                     .coerceIn(0f, 1f)
                                 LinearProgressIndicator(
                                     progress = { 1f - boostProgress },
@@ -435,9 +442,11 @@ private fun BoosterPerkRow(text: String) {
 }
 
 private fun formatRemainingTime(millis: Long): String {
-    val totalSec = (millis / 1000L).coerceAtLeast(0L)
-    val hrs = totalSec / 3600L
-    val mins = (totalSec % 3600L) / 60L
-    val secs = totalSec % 60L
-    return String.format(Locale.US, "%02dh %02dm %02ds", hrs, mins, secs)
+    return runCatching {
+        val totalSec = (millis / 1000L).coerceAtLeast(0L)
+        val hrs = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        String.format(Locale.US, "%02dh %02dm %02ds", hrs, mins, secs)
+    }.getOrDefault("24h 00m 00s")
 }

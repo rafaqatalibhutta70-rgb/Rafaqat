@@ -104,7 +104,9 @@ import com.rafaqat.tok.config.AppUpdateInfo
 import com.rafaqat.tok.config.PlayStoreLinkHelper
 import com.rafaqat.tok.data.repository.PlayInstallReferrerManager
 import com.rafaqat.tok.data.repository.SavedAccountsStore
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.viewmodel.RafaqatTokViewModel
+import kotlinx.coroutines.CancellationException
 
 enum class MainNavTab {
     HOME,
@@ -125,6 +127,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppSafety.ensureFirebaseApp(this)
         enableEdgeToEdge()
         pendingDeepLink = extractDeepLinkFromIntent(intent)
 
@@ -137,23 +140,26 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        AdMobManager.initialize(this)
+        runCatching { AdMobManager.initialize(this) }
     }
 
     override fun onResume() {
         super.onResume()
-        AdMobManager.attachActivity(this)
+        AppSafety.markHealthyRun(this)
+        runCatching { AdMobManager.attachActivity(this) }
     }
 
     override fun onDestroy() {
-        AdMobManager.detachActivity(this)
+        runCatching { AdMobManager.detachActivity(this) }
         super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        extractDeepLinkFromIntent(intent)?.let { link ->
-            pendingDeepLink = link
+        runCatching {
+            extractDeepLinkFromIntent(intent)?.let { link ->
+                pendingDeepLink = link
+            }
         }
     }
 
@@ -181,7 +187,7 @@ class MainActivity : ComponentActivity() {
                 return DeepLinkInfo.Profile(path.removePrefix("@").trim())
             }
             null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -250,18 +256,26 @@ fun RafaqatTokAppRoot(
     }
 
     LaunchedEffect(Unit) {
-        PlayInstallReferrerManager.checkOnce(context) { code ->
-            Handler(Looper.getMainLooper()).post {
-                if (viewModel.isUserLoggedIn.value) {
-                    viewModel.claimInviteCode(code, context) { res ->
-                        res.onSuccess {
-                            SavedAccountsStore.clearPendingInviteCode(context)
+        AppSafety.markHealthyRun(context)
+        try {
+            PlayInstallReferrerManager.checkOnce(context) { code ->
+                Handler(Looper.getMainLooper()).post {
+                    runCatching {
+                        if (viewModel.isUserLoggedIn.value) {
+                            viewModel.claimInviteCode(code, context) { res ->
+                                res.onSuccess {
+                                    SavedAccountsStore.clearPendingInviteCode(context)
+                                }
+                            }
+                        } else {
+                            viewModel.showBanner("Invite code $code detected! Sign in with Google to activate.")
                         }
                     }
-                } else {
-                    viewModel.showBanner("Invite code $code detected! Sign in with Google to activate.")
                 }
             }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
         }
     }
 
@@ -269,17 +283,24 @@ fun RafaqatTokAppRoot(
     var dismissedUpdateVersion by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(remoteConfig) {
-        AppUpdateChecker.checkFromRemoteConfig(remoteConfig)?.let { info ->
+        runCatching { AppUpdateChecker.checkFromRemoteConfig(remoteConfig) }.getOrNull()?.let { info ->
             availableUpdate = info
         }
     }
 
     LaunchedEffect(Unit) {
-        AppUpdateChecker.checkLiveStoreUpdate()?.let { storeInfo ->
+        val storeInfo = try {
+            AppUpdateChecker.checkLiveStoreUpdate()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
+        storeInfo?.let { info ->
             val existing = availableUpdate
-            if (existing == null || AppUpdateChecker.compareVersionNames(storeInfo.latestVersionName, existing.latestVersionName) > 0) {
-                availableUpdate = storeInfo.copy(
-                    isForceUpdate = existing?.isForceUpdate ?: storeInfo.isForceUpdate
+            if (existing == null || AppUpdateChecker.compareVersionNames(info.latestVersionName, existing.latestVersionName) > 0) {
+                availableUpdate = info.copy(
+                    isForceUpdate = existing?.isForceUpdate ?: info.isForceUpdate
                 )
             }
         }
@@ -287,8 +308,14 @@ fun RafaqatTokAppRoot(
 
     LaunchedEffect(bannerMessage) {
         bannerMessage?.let { msg ->
-            snackbarHostState.showSnackbar(msg)
-            viewModel.dismissBanner()
+            try {
+                snackbarHostState.showSnackbar(msg)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+            } finally {
+                viewModel.dismissBanner()
+            }
         }
     }
 
@@ -366,7 +393,9 @@ fun RafaqatTokAppRoot(
                         onStarted = {
                             showCreateStudio = false
                             currentTab = MainNavTab.HOME
-                            AdMobManager.showInterstitialIfReady(context.findHostActivity())
+                            runCatching {
+                                AdMobManager.showInterstitialIfReady(context.findHostActivity())
+                            }
                         }
                     )
                 },
@@ -437,11 +466,15 @@ fun RafaqatTokAppRoot(
                                 onTogglePinVideo = { vidId, pinned -> viewModel.togglePinVideo(vidId, pinned) },
                                 onDeleteVideo = { vidId -> viewModel.deleteOwnVideo(vidId) },
                                 onWatchRewardedAd = {
-                                    AdMobManager.showRewardedAd(
-                                        activity = context.findHostActivity(),
-                                        onRewardEarned = { viewModel.claimRewardedAdBonus() },
-                                        onUnavailable = { msg -> viewModel.showBanner(msg) }
-                                    )
+                                    runCatching {
+                                        AdMobManager.showRewardedAd(
+                                            activity = context.findHostActivity(),
+                                            onRewardEarned = { viewModel.claimRewardedAdBonus() },
+                                            onUnavailable = { msg -> viewModel.showBanner(msg) }
+                                        )
+                                    }.onFailure {
+                                        viewModel.showBanner("Ad is preparing. Please try again shortly.")
+                                    }
                                 }
                             )
                         }
@@ -550,15 +583,19 @@ fun RafaqatTokAppRoot(
                                     viewModel.showBanner("Wallet Coins Balance: ${userProfile.coinsBalance} Coins")
                                 },
                                 onWatchRewardedAd = {
-                                    AdMobManager.showRewardedAd(
-                                        activity = context.findHostActivity(),
-                                        onRewardEarned = {
-                                            viewModel.claimRewardedAdBonus()
-                                        },
-                                        onUnavailable = { msg ->
-                                            viewModel.showBanner(msg)
-                                        }
-                                    )
+                                    runCatching {
+                                        AdMobManager.showRewardedAd(
+                                            activity = context.findHostActivity(),
+                                            onRewardEarned = {
+                                                viewModel.claimRewardedAdBonus()
+                                            },
+                                            onUnavailable = { msg ->
+                                                viewModel.showBanner(msg)
+                                            }
+                                        )
+                                    }.onFailure {
+                                        viewModel.showBanner("Ad is preparing. Please try again shortly.")
+                                    }
                                 },
                                 onUpdatePrivacySettings = { newSettings ->
                                     viewModel.updatePrivacySettings(newSettings)
@@ -774,7 +811,9 @@ fun RafaqatTokAppRoot(
                     confirmButton = {
                         Button(
                             onClick = {
-                                AppUpdateChecker.openUpdateUrl(context, activeUpdate.updateUrl)
+                                runCatching {
+                                    AppUpdateChecker.openUpdateUrl(context, activeUpdate.updateUrl)
+                                }
                                 if (!activeUpdate.isForceUpdate) {
                                     dismissedUpdateVersion = activeUpdate.latestVersionName
                                 }
@@ -947,8 +986,6 @@ private fun BottomNavItem(
     }
 }
 
-private tailrec fun Context.findHostActivity(): Activity? = when (this) {
-    is Activity -> if (!isFinishing && !isDestroyed) this else null
-    is ContextWrapper -> baseContext.findHostActivity()
-    else -> null
+private fun Context.findHostActivity(): Activity? {
+    return AppSafety.findActivity(this)?.takeIf { AppSafety.isActivityAlive(it) }
 }

@@ -30,15 +30,26 @@ object VideoPlayerSupport {
         simpleCache?.let { return it }
         return synchronized(this) {
             simpleCache?.let { return it }
-            try {
-                val appCtx = context.applicationContext
-                val cacheDir = File(appCtx.cacheDir, "vibza_video_cache")
+            val appCtx = context.applicationContext
+            val cacheDir = File(appCtx.cacheDir, "vibza_video_cache")
+            fun createFreshCache(): SimpleCache {
+                if (!cacheDir.exists()) cacheDir.mkdirs()
                 val evictor = LeastRecentlyUsedCacheEvictor(100L * 1024L * 1024L) // 100 MB
                 val databaseProvider = StandaloneDatabaseProvider(appCtx)
-                SimpleCache(cacheDir, evictor, databaseProvider).also { simpleCache = it }
+                return SimpleCache(cacheDir, evictor, databaseProvider)
+            }
+            try {
+                createFreshCache().also { simpleCache = it }
             } catch (t: Throwable) {
-                Log.w("VideoPlayerSupport", "Could not initialize disk video cache", t)
-                null
+                Log.w("VideoPlayerSupport", "Video cache corrupted, auto-repairing...", t)
+                runCatching { cacheDir.deleteRecursively() }
+                runCatching { appCtx.deleteDatabase("exoplayer_internal.db") }
+                try {
+                    createFreshCache().also { simpleCache = it }
+                } catch (retryErr: Throwable) {
+                    Log.w("VideoPlayerSupport", "Could not initialize disk video cache after repair", retryErr)
+                    null
+                }
             }
         }
     }
@@ -114,46 +125,45 @@ object VideoPlayerSupport {
     fun calculateCacheSizeBytes(context: Context): Long {
         return try {
             folderSize(context.cacheDir)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             0L
         }
     }
 
     @kotlin.OptIn(ExperimentalCoilApi::class)
     fun clearAppCaches(context: Context): Long {
-        try {
+        runCatching {
             val loader = context.applicationContext.imageLoader
             loader.memoryCache?.clear()
             loader.diskCache?.clear()
-        } catch (_: Exception) {}
+        }
 
-        try {
+        runCatching {
             simpleCache?.let { cache ->
                 for (key in cache.keys.toList()) {
-                    try {
-                        cache.removeResource(key)
-                    } catch (_: Exception) {}
+                    runCatching { cache.removeResource(key) }
                 }
             }
-        } catch (_: Exception) {}
+        }
 
-        try {
+        runCatching {
             context.cacheDir.listFiles()?.forEach { child ->
                 if (child.name != "vibza_video_cache") {
                     child.deleteRecursively()
                 }
             }
-        } catch (_: Exception) {}
+        }
 
         return calculateCacheSizeBytes(context)
     }
 
     fun formatBytes(bytes: Long): String {
-        val mb = bytes / (1024.0 * 1024.0)
+        val safeBytes = bytes.coerceAtLeast(0L)
+        val mb = safeBytes / (1024.0 * 1024.0)
         return if (mb >= 1.0) {
             String.format(Locale.US, "%.1f MB", mb)
         } else {
-            val kb = (bytes / 1024L).coerceAtLeast(0L)
+            val kb = (safeBytes / 1024L).coerceAtLeast(0L)
             "$kb KB"
         }
     }
@@ -162,8 +172,10 @@ object VideoPlayerSupport {
         if (file == null || !file.exists()) return 0L
         if (file.isFile) return file.length()
         var total = 0L
-        file.listFiles()?.forEach { child ->
-            total += folderSize(child)
+        runCatching {
+            file.listFiles()?.forEach { child ->
+                total += folderSize(child)
+            }
         }
         return total
     }

@@ -1,11 +1,7 @@
 package com.rafaqat.tok.ui.profile
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -38,7 +34,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -98,6 +93,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -127,6 +123,7 @@ import com.rafaqat.tok.data.model.VideoPost
 import com.rafaqat.tok.data.model.WithdrawRequestItem
 import com.rafaqat.tok.data.repository.PickerMediaCopyHelper
 import com.rafaqat.tok.data.repository.formatCount
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.components.InlineSponsoredAdCard
 import com.rafaqat.tok.ui.theme.AuroraAmberGold
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
@@ -239,20 +236,28 @@ fun TikTokProfileScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             coroutineScope.launch {
-                val copied = PickerMediaCopyHelper.copyImageUriToAppCache(context, uri, prefix = "profile_avatar")
-                copied.onSuccess { localUri ->
-                    onUpdateProfile(
-                        userProfile.displayName,
-                        userProfile.username,
-                        userProfile.bio,
-                        localUri.toString()
-                    )
-                }.onFailure { err ->
-                    Toast.makeText(
+                try {
+                    val copied = PickerMediaCopyHelper.copyImageUriToAppCache(context, uri, prefix = "profile_avatar")
+                    copied.onSuccess { localUri ->
+                        onUpdateProfile(
+                            userProfile.displayName,
+                            userProfile.username,
+                            userProfile.bio,
+                            localUri.toString()
+                        )
+                    }.onFailure { err ->
+                        AppSafety.safeToast(
+                            context,
+                            err.message ?: "Could not load selected profile photo."
+                        )
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    AppSafety.safeToast(
                         context,
-                        err.message ?: "Could not load selected profile photo.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                        t.message ?: "Could not load selected profile photo."
+                    )
                 }
             }
         }
@@ -264,7 +269,7 @@ fun TikTokProfileScreen(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
             )
         } catch (_: Throwable) {
-            Toast.makeText(context, "Unable to open photo picker on this device.", Toast.LENGTH_SHORT).show()
+            AppSafety.safeToast(context, "Unable to open photo picker on this device.")
         }
     }
 
@@ -464,12 +469,15 @@ fun TikTokProfileScreen(
 
                         Surface(
                             onClick = {
-                                try {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    val clip = ClipData.newPlainText("Username", "@${userProfile.username}")
-                                    clipboard?.setPrimaryClip(clip)
-                                    Toast.makeText(context, "Handle copied!", Toast.LENGTH_SHORT).show()
-                                } catch (_: Exception) {}
+                                if (!AppSafety.safeCopyToClipboard(
+                                        context,
+                                        "Username",
+                                        "@${userProfile.username.ifBlank { "creator" }}",
+                                        "Handle copied!"
+                                    )
+                                ) {
+                                    AppSafety.safeToast(context, "Could not copy handle.")
+                                }
                             },
                             shape = RoundedCornerShape(14.dp),
                             color = AuroraMidnightSurface.copy(alpha = 0.7f),
@@ -588,22 +596,18 @@ fun TikTokProfileScreen(
 
                                 OutlinedButton(
                                     onClick = {
-                                        try {
-                                            val sendIntent: Intent = Intent().apply {
-                                                action = Intent.ACTION_SEND
-                                                putExtra(
-                                                    Intent.EXTRA_TEXT,
-                                                    "Check out @${userProfile.username}'s channel on Vibza!\n${PlayStoreLinkHelper.PLAY_STORE_APP_URL}"
-                                                )
-                                                type = "text/plain"
-                                            }
-                                            val shareIntent = Intent.createChooser(sendIntent, "Share Channel").apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                            context.startActivity(shareIntent)
-                                        } catch (_: Exception) {
-                                            Toast.makeText(context, "Unable to open share menu.", Toast.LENGTH_SHORT).show()
+                                        val sendIntent = Intent().apply {
+                                            action = Intent.ACTION_SEND
+                                            putExtra(
+                                                Intent.EXTRA_TEXT,
+                                                "Check out @${userProfile.username.ifBlank { "creator" }}'s channel on Vibza!\n${PlayStoreLinkHelper.PLAY_STORE_APP_URL}"
+                                            )
+                                            type = "text/plain"
                                         }
+                                        val shareIntent = Intent.createChooser(sendIntent, "Share Channel").apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        AppSafety.safeStartActivity(context, shareIntent, "Unable to open share menu.")
                                     },
                                     modifier = Modifier
                                         .weight(1f)
@@ -1012,7 +1016,7 @@ fun TikTokProfileScreen(
                 val videoRows = filteredVideos.chunked(3)
                 items(
                     count = videoRows.size,
-                    key = { rowIdx -> "${selectedTabIndex}_${rowIdx}_${videoRows[rowIdx].firstOrNull()?.id ?: ""}" }
+                    key = { rowIdx -> "${selectedTabIndex}_${rowIdx}_${videoRows.getOrNull(rowIdx)?.firstOrNull()?.id.orEmpty()}" }
                 ) { rowIndex ->
                     val rowVideos = videoRows[rowIndex]
                     Row(
@@ -1347,10 +1351,10 @@ fun TikTokProfileScreen(
                                     val cleanUsername = editUsername.trim().removePrefix("@")
                                     when {
                                         cleanName.isBlank() -> {
-                                            Toast.makeText(context, "Please enter your display name.", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Please enter your display name.")
                                         }
                                         !Regex("^[a-zA-Z0-9._]{2,30}$").matches(cleanUsername) -> {
-                                            Toast.makeText(context, "Username must be 2–30 letters, numbers, dots or underscores.", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Username must be 2–30 letters, numbers, dots or underscores.")
                                         }
                                         else -> {
                                             onUpdateProfile(cleanName, cleanUsername, editBio.trim(), null)
@@ -1502,11 +1506,15 @@ fun TikTokProfileScreen(
                             LaunchedEffect(listTitle, userProfile.uid) {
                                 isLoadingUsers = true
                                 realUsers = try {
-                                    onLoadSocialUsers(userProfile.uid, isFollowingTab)
-                                } catch (_: Exception) {
+                                    if (userProfile.uid.isBlank()) emptyList()
+                                    else onLoadSocialUsers(userProfile.uid, isFollowingTab)
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (_: Throwable) {
                                     emptyList()
+                                } finally {
+                                    isLoadingUsers = false
                                 }
-                                isLoadingUsers = false
                             }
 
                             if (isLoadingUsers) {
@@ -1536,19 +1544,22 @@ fun TikTokProfileScreen(
                                     val interval = adsConfig.followAdInterval.coerceAtLeast(1)
                                     val built = mutableListOf<SocialListEntry>()
                                     var adSlot = 0
-                                    realUsers.distinctBy { it.uid }.forEachIndexed { idx, userItem ->
-                                        built.add(SocialListEntry.UserRow(userItem))
-                                        if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
-                                            built.add(SocialListEntry.AdSlot(adSlot++))
+                                    realUsers
+                                        .filter { it.uid.isNotBlank() }
+                                        .distinctBy { it.uid }
+                                        .forEachIndexed { idx, userItem ->
+                                            built.add(SocialListEntry.UserRow(userItem))
+                                            if (adsConfig.isEnabled && (idx + 1) % interval == 0) {
+                                                built.add(SocialListEntry.AdSlot(adSlot++))
+                                            }
                                         }
-                                    }
                                     built
                                 }
                                 LazyColumn(
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxWidth().height(320.dp)
                                 ) {
-                                    items(socialEntries, key = { it.entryKey }) { entry ->
+                                    itemsIndexed(socialEntries, key = { idx, entry -> "${idx}_${entry.entryKey}" }) { _, entry ->
                                         when (entry) {
                                             is SocialListEntry.AdSlot -> {
                                                 InlineSponsoredAdCard(

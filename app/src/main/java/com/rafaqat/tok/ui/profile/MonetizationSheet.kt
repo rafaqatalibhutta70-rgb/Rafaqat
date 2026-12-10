@@ -1,10 +1,6 @@
 package com.rafaqat.tok.ui.profile
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +78,7 @@ import com.rafaqat.tok.data.model.RemoteConfigGate
 import com.rafaqat.tok.data.model.VideoPost
 import com.rafaqat.tok.data.model.WithdrawRequestItem
 import com.rafaqat.tok.data.repository.formatCount
+import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.components.InlineSponsoredAdCard
 import com.rafaqat.tok.ui.theme.AuroraAmberGold
 import com.rafaqat.tok.ui.theme.AuroraBorderSlate
@@ -97,6 +95,7 @@ import com.rafaqat.tok.ui.theme.TikTokMutedGray
 import com.rafaqat.tok.ui.theme.TikTokRed
 import com.rafaqat.tok.ui.theme.TikTokVipGold
 import com.rafaqat.tok.ui.theme.TikTokWhite
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -163,6 +162,25 @@ fun MonetizationSheet(
         )
     }
     var isWithdrawing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isApplying) {
+        if (isApplying) {
+            delay(20_000L)
+            isApplying = false
+        }
+    }
+    LaunchedEffect(isClaimingInvite) {
+        if (isClaimingInvite) {
+            delay(20_000L)
+            isClaimingInvite = false
+        }
+    }
+    LaunchedEffect(isWithdrawing) {
+        if (isWithdrawing) {
+            delay(20_000L)
+            isWithdrawing = false
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -539,16 +557,14 @@ fun MonetizationSheet(
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedButton(
                                                 onClick = {
-                                                    try {
-                                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                        if (clipboard != null) {
-                                                            clipboard.setPrimaryClip(ClipData.newPlainText("Vibza APKPure Invite", inviteShareUrl))
-                                                            Toast.makeText(context, "APKPure referral link copied!", Toast.LENGTH_SHORT).show()
-                                                        } else {
-                                                            Toast.makeText(context, "Clipboard unavailable on this device.", Toast.LENGTH_SHORT).show()
-                                                        }
-                                                    } catch (_: Throwable) {
-                                                        Toast.makeText(context, "Could not copy invite link.", Toast.LENGTH_SHORT).show()
+                                                    if (!AppSafety.safeCopyToClipboard(
+                                                            context,
+                                                            "Vibza APKPure Invite",
+                                                            inviteShareUrl,
+                                                            "APKPure referral link copied!"
+                                                        )
+                                                    ) {
+                                                        AppSafety.safeToast(context, "Clipboard unavailable on this device.")
                                                     }
                                                 },
                                                 border = BorderStroke(1.dp, TikTokCyan.copy(alpha = 0.6f)),
@@ -561,20 +577,18 @@ fun MonetizationSheet(
                                             }
                                             Button(
                                                 onClick = {
-                                                    try {
-                                                        val shareText = "Download Vibza on APKPure & join with my invite code $myInviteCode:\n$inviteShareUrl"
-                                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                                            type = "text/plain"
-                                                            putExtra(Intent.EXTRA_TEXT, shareText)
-                                                        }
-                                                        context.startActivity(
-                                                            Intent.createChooser(intent, "Share APKPure Invite").apply {
-                                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                            }
-                                                        )
-                                                    } catch (_: Throwable) {
-                                                        Toast.makeText(context, "Unable to open share dialog.", Toast.LENGTH_SHORT).show()
+                                                    val shareText = "Download Vibza on APKPure & join with my invite code $myInviteCode:\n$inviteShareUrl"
+                                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_TEXT, shareText)
                                                     }
+                                                    AppSafety.safeStartActivity(
+                                                        context,
+                                                        Intent.createChooser(intent, "Share APKPure Invite").apply {
+                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        },
+                                                        "Unable to open share dialog."
+                                                    )
                                                 },
                                                 colors = ButtonDefaults.buttonColors(containerColor = AuroraEmerald),
                                                 shape = RoundedCornerShape(10.dp),
@@ -849,22 +863,22 @@ fun MonetizationSheet(
                                     val cleanTitle = accountTitle.trim()
                                     when {
                                         RemoteConfigGate.current.isAppBlocked || RemoteConfigGate.current.disableRechargeAndWithdraw -> {
-                                            Toast.makeText(context, "Withdrawals are temporarily paused by admin.", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Withdrawals are temporarily paused by admin.")
                                         }
                                         hasPendingWithdraw -> {
-                                            Toast.makeText(context, "You already have a pending withdrawal under review.", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "You already have a pending withdrawal under review.")
                                         }
                                         requestedAmount < RafaqatTokConfig.MONETIZE_MIN_WITHDRAW_PKR -> {
-                                            Toast.makeText(context, "Minimum withdrawal is Rs. ${RafaqatTokConfig.MONETIZE_MIN_WITHDRAW_PKR} PKR", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Minimum withdrawal is Rs. ${RafaqatTokConfig.MONETIZE_MIN_WITHDRAW_PKR} PKR")
                                         }
                                         userProfile.monetizeBalancePkr < requestedAmount -> {
-                                            Toast.makeText(context, "Insufficient Verified Balance (Rs. ${userProfile.monetizeBalancePkr})", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Insufficient Verified Balance (Rs. ${userProfile.monetizeBalancePkr})")
                                         }
                                         !Regex("^03\\d{9}$").matches(cleanPhone) -> {
-                                            Toast.makeText(context, "Enter valid 11-digit number (03XXXXXXXXX)", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Enter valid 11-digit number (03XXXXXXXXX)")
                                         }
                                         cleanTitle.length < 3 -> {
-                                            Toast.makeText(context, "Enter valid account title / full name", Toast.LENGTH_SHORT).show()
+                                            AppSafety.safeToast(context, "Enter valid account title / full name")
                                         }
                                         else -> {
                                             isWithdrawing = true
@@ -942,7 +956,7 @@ private fun EligibilityCriterionRow(
     target: Long
 ) {
     val met = current >= target
-    val progress = (current.toFloat() / target.toFloat()).coerceIn(0f, 1f)
+    val progress = (current.toFloat() / target.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),

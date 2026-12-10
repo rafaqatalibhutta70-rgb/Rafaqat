@@ -11,7 +11,7 @@ object PlayInstallReferrerManager {
         context: Context,
         onInviteCodeFound: (String) -> Unit
     ) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
         if (SavedAccountsStore.isInstallReferrerChecked(appContext)) return
 
         try {
@@ -21,12 +21,12 @@ object PlayInstallReferrerManager {
                     try {
                         when (responseCode) {
                             InstallReferrerClient.InstallReferrerResponse.OK -> {
-                                val referrerString = client.installReferrer?.installReferrer
+                                val referrerString = runCatching { client.installReferrer?.installReferrer }.getOrNull()
                                 val code = PlayStoreLinkHelper.extractInviteCodeFromRaw(referrerString)
                                 SavedAccountsStore.markInstallReferrerChecked(appContext)
                                 if (!code.isNullOrBlank()) {
                                     SavedAccountsStore.setPendingInviteCode(appContext, code)
-                                    onInviteCodeFound(code)
+                                    runCatching { onInviteCodeFound(code) }
                                 }
                             }
                             InstallReferrerClient.InstallReferrerResponse.FEATURE_NOT_SUPPORTED,
