@@ -64,19 +64,43 @@ jobs:
           if [ ! -f debug.keystore ]; then
             if [ -n "$KEYSTORE_BASE64" ]; then
               printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > debug.keystore
+              echo "Restored debug.keystore from KEYSTORE_BASE64 secret"
             elif [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
+              echo "Restored debug.keystore from debug.keystore.base64"
             else
-              echo "::warning::debug.keystore.base64 was not synced; generating fallback debug.keystore via keytool."
-              keytool -genkeypair -noprompt \
-                -keystore debug.keystore \
-                -storepass android \
-                -keypass android \
-                -alias androiddebugkey \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              FOUND_KS=""
+              while IFS= read -r COMMIT_HASH; do
+                [ -z "$COMMIT_HASH" ] && continue
+                MATCH_KS=$(git ls-tree -r --name-only "$COMMIT_HASH" | grep -E '(^|/)debug\.keystore\.base64$' | head -n 1 || true)
+                if [ -n "$MATCH_KS" ]; then
+                  git show "${COMMIT_HASH}:${MATCH_KS}" | tr -d '\n\r ' | base64 -d > debug.keystore
+                  FOUND_KS="${COMMIT_HASH}:${MATCH_KS}"
+                  echo "Restored debug.keystore from git history (${FOUND_KS})"
+                  break
+                fi
+              done < <(git rev-list --all -n 80)
+              if [ -z "$FOUND_KS" ]; then
+                echo "::warning::debug.keystore.base64 was not synced; generating fallback debug.keystore via keytool."
+                keytool -genkeypair -noprompt \
+                  -keystore debug.keystore \
+                  -storepass android \
+                  -keypass android \
+                  -alias androiddebugkey \
+                  -keyalg RSA -keysize 2048 -validity 10000 \
+                  -dname "CN=Android Debug,O=Android,C=US"
+              fi
             fi
           fi
+          KS_INFO=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null || true)
+          APK_SHA1=$(printf '%s\n' "$KS_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d ' \r')
+          APK_SHA256=$(printf '%s\n' "$KS_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d ' \r')
+          echo "Signing SHA-1: ${APK_SHA1}"
+          echo "Signing SHA-256: ${APK_SHA256}"
+          {
+            echo "APK_SHA1=${APK_SHA1}"
+            echo "APK_SHA256=${APK_SHA256}"
+          } >> "$GITHUB_ENV"
 
       - name: Build signed Release APK
         run: |
@@ -99,10 +123,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v1.8"
+          NOTES="Signed Release APK for Vibza v1.8 (versionCode 9)
+
+          SHA-1: ${APK_SHA1}
+          SHA-256: ${APK_SHA256}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" Vibza-v1.8.apk --clobber
+            gh release edit "$TAG" --notes "$NOTES" || true
           else
             gh release create "$TAG" Vibza-v1.8.apk \
               --title "Vibza v1.8 Release APK" \
-              --notes "Signed Release APK for Vibza v1.8 (versionCode 9)"
+              --notes "$NOTES"
           fi

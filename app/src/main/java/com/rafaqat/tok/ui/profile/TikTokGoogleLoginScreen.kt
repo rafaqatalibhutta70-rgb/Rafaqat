@@ -1,7 +1,11 @@
 package com.rafaqat.tok.ui.profile
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -14,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -49,6 +54,33 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.security.MessageDigest
+
+@Suppress("DEPRECATION")
+private fun getAppSigningSha1(context: Context): String {
+    return try {
+        val pm = context.packageManager
+        val pkgName = context.packageName
+        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val pkgInfo = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = pkgInfo.signingInfo
+            val signatures = if (signingInfo?.hasMultipleSigners() == true) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo?.signingCertificateHistory
+            }
+            signatures?.firstOrNull()?.toByteArray()
+        } else {
+            val pkgInfo = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+            pkgInfo.signatures?.firstOrNull()?.toByteArray()
+        }
+        if (certBytes == null) return ""
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { byte -> "%02X".format(byte) }
+    } catch (_: Throwable) {
+        ""
+    }
+}
 
 private suspend fun tryGoogleIdOption(
     credentialManager: CredentialManager,
@@ -395,6 +427,16 @@ fun TikTokGoogleLoginScreen(
                     .padding(bottom = 8.dp)
             ) {
                 lastStatusMessage?.let { status ->
+                    val apkSha1 = remember(context) { getAppSigningSha1(context) }
+                    val isCertOrConfigError = remember(status) {
+                        val lower = status.lowercase()
+                        lower.contains("certificate") ||
+                            lower.contains("hash") ||
+                            lower.contains("17064") ||
+                            lower.contains("developer") ||
+                            lower.contains("cancelled") ||
+                            lower.contains("unauthorized")
+                    }
                     Surface(
                         color = AuroraCoral.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, AuroraCoral.copy(alpha = 0.45f)),
@@ -403,14 +445,53 @@ fun TikTokGoogleLoginScreen(
                             .fillMaxWidth()
                             .padding(bottom = 10.dp)
                     ) {
-                        Text(
-                            text = status,
-                            color = AuroraIvory,
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 16.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = status,
+                                color = AuroraIvory,
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 16.sp
+                            )
+                            if (isCertOrConfigError && apkSha1.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Installed APK SHA-1: $apkSha1",
+                                    color = AuroraAmberGold,
+                                    fontSize = 10.sp,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 14.sp
+                                )
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("APK SHA-1", apkSha1))
+                                            AppSafety.safeToast(context, "APK SHA-1 copied!", Toast.LENGTH_SHORT)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy APK SHA-1",
+                                        tint = AuroraEmerald,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Copy APK SHA-1",
+                                        color = AuroraEmerald,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -434,7 +515,6 @@ fun TikTokGoogleLoginScreen(
                                 onError = { msg ->
                                     clearOnNextTry = true
                                     lastStatusMessage = msg
-                                    AppSafety.safeToast(context, msg, Toast.LENGTH_LONG)
                                 }
                             )
                         }
@@ -509,7 +589,6 @@ fun TikTokGoogleLoginScreen(
                                 },
                                 onError = { msg ->
                                     lastStatusMessage = msg
-                                    AppSafety.safeToast(context, msg, Toast.LENGTH_LONG)
                                 }
                             )
                         }
