@@ -66,7 +66,7 @@ jobs:
               printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > debug.keystore
               echo "Restored debug.keystore from KEYSTORE_BASE64 secret"
             else
-              FOUND_B64=$(find . -maxdepth 2 -name '*keystore*.base64' -type f | head -n 1 || true)
+              FOUND_B64=$(find . -maxdepth 2 -type f \( -iname '*keystore*.base64' -o -iname 'KEYSTORE_BASE64*' \) | head -n 1 || true)
               if [ -n "$FOUND_B64" ]; then
                 tr -d '\n\r ' < "$FOUND_B64" | base64 -d > debug.keystore
                 echo "Restored debug.keystore from ${FOUND_B64}"
@@ -74,7 +74,7 @@ jobs:
                 FOUND_KS=""
                 while IFS= read -r COMMIT_HASH; do
                   [ -z "$COMMIT_HASH" ] && continue
-                  MATCH_KS=$(git ls-tree -r --name-only "$COMMIT_HASH" | grep -E '(^|/)[^/]*keystore[^/]*\.base64$' | head -n 1 || true)
+                  MATCH_KS=$(git ls-tree -r --name-only "$COMMIT_HASH" | grep -Ei '(^|/)([^/]*keystore[^/]*\.base64|KEYSTORE_BASE64)$' | head -n 1 || true)
                   if [ -n "$MATCH_KS" ]; then
                     git show "${COMMIT_HASH}:${MATCH_KS}" | tr -d '\n\r ' | base64 -d > debug.keystore
                     FOUND_KS="${COMMIT_HASH}:${MATCH_KS}"
@@ -83,7 +83,7 @@ jobs:
                   fi
                 done < <(git rev-list --all -n 80)
                 if [ -z "$FOUND_KS" ]; then
-                  echo "::error::Missing debug.keystore.base64 (excluded by AI Studio GitHub sync). Upload debug.keystore.base64 to GitHub or add KEYSTORE_BASE64 in Settings -> Secrets -> Actions so the APK matches APKPure signature 2c55307fe25057e2d97a683d7a9a2d67404cbe15."
+                  echo "::error::Missing signing keystore. Add KEYSTORE_BASE64 in GitHub Repo -> Settings -> Secrets and variables -> Actions, or upload KEYSTORE_BASE64 / debug.keystore.base64 directly on GitHub."
                   exit 1
                 fi
               fi
