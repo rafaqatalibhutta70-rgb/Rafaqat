@@ -7,9 +7,12 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
@@ -152,7 +155,7 @@ fun launchRealGoogleSignIn(
         val credentialManager = CredentialManager.create(activityContext)
 
         var shouldTrySecondaryOrBrowser = false
-        var primaryFailureMessage = "Sign-in cancelled. Please select a Google account to continue."
+        var primaryFailureMessage = "Sign-in cancelled. Tap Sign in via Browser below to continue."
 
         try {
             if (clearPreviousStateFirst) {
@@ -186,19 +189,20 @@ fun launchRealGoogleSignIn(
             throw c
         } catch (e: GetCredentialCancellationException) {
             val elapsedMs = System.currentTimeMillis() - startedAt
-            Log.w("GoogleAuth", "Google Sign-In cancelled in ${elapsedMs}ms: ${e.message}", e)
-            // If Play Services / OEM ROM dismissed the bottom-sheet instantly (< 850ms), auto-recover via fallbacks
-            if (elapsedMs < 850L) {
+            Log.w("GoogleAuth", "Google Sign-In cancelled in ${elapsedMs}ms (retry=$clearPreviousStateFirst): ${e.message}", e)
+            // Play Services often takes 1-2.5s over mobile data before dismissing due to SHA-1/OAuth mismatch on renamed packages;
+            // auto-recover via Tier 2 / Browser OAuth when dismissed quickly OR on retry tap.
+            if (clearPreviousStateFirst || elapsedMs < 2_500L) {
                 shouldTrySecondaryOrBrowser = true
             } else {
                 onLoadingChanged(false)
-                onError("Sign-in cancelled. Tap Continue with Google or use Browser Sign-In below.")
+                onError("Sign-in cancelled. Tap Continue with Google again or use Sign in via Browser below.")
                 return@launch
             }
         } catch (e: NoCredentialException) {
             Log.w("GoogleAuth", "NoCredentialException from primary option: ${e.message}", e)
             shouldTrySecondaryOrBrowser = true
-            primaryFailureMessage = "No Google credential returned. Trying backup sign-in..."
+            primaryFailureMessage = "No Google credential returned. Opening backup sign-in..."
         } catch (e: GetCredentialException) {
             Log.e("GoogleAuth", "Credential Manager error: ${e.type} - ${e.message}", e)
             shouldTrySecondaryOrBrowser = true
@@ -231,7 +235,7 @@ fun launchRealGoogleSignIn(
             Log.w("GoogleAuth", "Secondary GetGoogleIdOption fallback failed: ${t.message}")
         }
 
-        // Tier 3: Firebase Browser OAuth (works even on OEM ROMs or before SHA-1 propagation)
+        // Tier 3: Firebase Browser OAuth (works on every package ID & device without SHA-1 dependency)
         if (hostActivity != null) {
             try {
                 val browserResult = tryBrowserOAuthFallback(hostActivity)
@@ -293,31 +297,32 @@ fun TikTokGoogleLoginScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(TikTokBlack)
             .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(24.dp)
             .testTag("tiktok_google_login_screen")
     ) {
+        val viewportMinHeight = maxHeight
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 20.dp),
+                .fillMaxWidth()
+                .heightIn(min = viewportMinHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(top = 40.dp)
+                modifier = Modifier.padding(top = 12.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
-                            .size(84.dp)
-                            .clip(RoundedCornerShape(26.dp))
+                            .size(76.dp)
+                            .clip(RoundedCornerShape(24.dp))
                             .background(
                                 Brush.linearGradient(
                                     listOf(AuroraEmerald.copy(alpha = 0.55f), AuroraAmberGold.copy(alpha = 0.55f))
@@ -326,8 +331,8 @@ fun TikTokGoogleLoginScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
-                            .clip(RoundedCornerShape(22.dp))
+                            .size(66.dp)
+                            .clip(RoundedCornerShape(20.dp))
                             .background(TikTokElevatedSurface),
                         contentAlignment = Alignment.Center
                     ) {
@@ -335,23 +340,23 @@ fun TikTokGoogleLoginScreen(
                             imageVector = Icons.Default.Videocam,
                             contentDescription = "Vibza Studio",
                             tint = AuroraEmerald,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(32.dp)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
                     text = "Welcome to Vibza",
                     fontFamily = OutfitFontFamily,
                     color = TikTokWhite,
-                    fontSize = 25.sp,
+                    fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
                     text = "Sign in with Google to record original clips, customize your creator space, and connect with your circle.",
@@ -359,10 +364,10 @@ fun TikTokGoogleLoginScreen(
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,
                     lineHeight = 18.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp)
                 )
 
-                Spacer(modifier = Modifier.height(32.dp))
+                Spacer(modifier = Modifier.height(20.dp))
 
                 Card(
                     colors = CardDefaults.cardColors(containerColor = TikTokCardGray),
@@ -371,8 +376,8 @@ fun TikTokGoogleLoginScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         FeatureRow("Verified Google creator identity")
                         FeatureRow("Zero demo accounts • Start clean from 0")
@@ -381,9 +386,13 @@ fun TikTokGoogleLoginScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(16.dp))
+
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
             ) {
                 lastStatusMessage?.let { status ->
                     Surface(
@@ -392,7 +401,7 @@ fun TikTokGoogleLoginScreen(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 12.dp)
+                            .padding(bottom = 10.dp)
                     ) {
                         Text(
                             text = status,
@@ -400,7 +409,7 @@ fun TikTokGoogleLoginScreen(
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                             lineHeight = 16.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                         )
                     }
                 }
@@ -435,7 +444,7 @@ fun TikTokGoogleLoginScreen(
                     color = Color.White,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("continue_with_google_btn")
                 ) {
                     Row(
@@ -484,9 +493,9 @@ fun TikTokGoogleLoginScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                TextButton(
+                OutlinedButton(
                     onClick = {
                         if (!isLoading) {
                             lastStatusMessage = null
@@ -506,17 +515,33 @@ fun TikTokGoogleLoginScreen(
                         }
                     },
                     enabled = !isLoading,
-                    modifier = Modifier.testTag("browser_google_signin_btn")
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, AuroraEmerald.copy(alpha = 0.65f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AuroraEmerald.copy(alpha = 0.08f),
+                        contentColor = AuroraEmerald
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("browser_google_signin_btn")
                 ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        tint = AuroraEmerald,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Having trouble? Sign in via Browser",
+                        text = "Sign in via Browser",
                         color = AuroraEmerald,
-                        fontSize = 12.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
                     text = "By continuing, you agree to Vibza Terms of Service and confirm that you have read our Privacy Policy.",

@@ -453,16 +453,25 @@ fun TikTokFeedScreen(
                     Spacer(modifier = Modifier.height(24.dp))
 
                     if (isDiscoverAuthNeeded && onGoogleCredential != null) {
+                        var retryFeedSignIn by remember { mutableStateOf(false) }
                         Button(
                             onClick = {
                                 if (!isGoogleSigningIn) {
                                     launchRealGoogleSignIn(
                                         context = context,
                                         scope = scope,
+                                        clearPreviousStateFirst = retryFeedSignIn,
                                         onLoadingChanged = { isGoogleSigningIn = it },
-                                        onCredentialReady = onGoogleCredential,
-                                        onAuthSessionReady = { onGoogleSessionReady?.invoke() },
+                                        onCredentialReady = { cred ->
+                                            retryFeedSignIn = false
+                                            onGoogleCredential(cred)
+                                        },
+                                        onAuthSessionReady = {
+                                            retryFeedSignIn = false
+                                            onGoogleSessionReady?.invoke()
+                                        },
                                         onError = { msg ->
+                                            retryFeedSignIn = true
                                             AppSafety.safeToast(context, msg)
                                             onUploadClick()
                                         }

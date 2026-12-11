@@ -629,30 +629,46 @@ class RafaqatRepository @JvmOverloads constructor(
         val webClientId = runCatching {
             context.getString(R.string.default_web_client_id).trim()
         }.getOrDefault("")
-        if (webClientId.isBlank()) {
-            throw IllegalStateException("Please Log Out and Sign In again before deleting your account.")
+        val activity = withContext(Dispatchers.Main) { findActivityContext(context) }
+        val activityOrContext = activity ?: context
+
+        if (webClientId.isNotBlank()) {
+            try {
+                val credentialManager = CredentialManager.create(activityOrContext)
+                val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId).build()
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(signInOption)
+                    .build()
+                val result = withContext(Dispatchers.Main) {
+                    credentialManager.getCredential(activityOrContext, request)
+                }
+                val credential = result.credential
+                if (credential is CustomCredential &&
+                    credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                    val authCred = GoogleAuthProvider.getCredential(googleIdToken, null)
+                    firebaseUser.reauthenticate(authCred).await()
+                    return
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Log.w("RafaqatRepository", "Credential Manager reauth failed; trying browser OAuth reauth", t)
+            }
         }
-        val activityOrContext = withContext(Dispatchers.Main) {
-            findActivityContext(context) ?: context
+
+        if (activity != null) {
+            val provider = com.google.firebase.auth.OAuthProvider.newBuilder("google.com")
+                .addCustomParameter("prompt", "select_account")
+                .build()
+            withContext(Dispatchers.Main) {
+                firebaseUser.startActivityForReauthenticateWithProvider(activity, provider).await()
+            }
+            return
         }
-        val credentialManager = CredentialManager.create(activityOrContext)
-        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId).build()
-        val request = GetCredentialRequest.Builder()
-            .addCredentialOption(signInOption)
-            .build()
-        val result = withContext(Dispatchers.Main) {
-            credentialManager.getCredential(activityOrContext, request)
-        }
-        val credential = result.credential
-        if (credential is CustomCredential &&
-            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-        ) {
-            val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
-            val authCred = GoogleAuthProvider.getCredential(googleIdToken, null)
-            firebaseUser.reauthenticate(authCred).await()
-        } else {
-            throw IllegalStateException("Could not verify your Google account. Please Log Out and Sign In again.")
-        }
+
+        throw IllegalStateException("Could not verify your Google account. Please Log Out and Sign In again.")
     }
 
     suspend fun deleteOwnAccount(context: Context? = null): Result<Unit> = withContext(Dispatchers.IO) {
