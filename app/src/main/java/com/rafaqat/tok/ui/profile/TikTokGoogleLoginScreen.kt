@@ -1,5 +1,6 @@
 package com.rafaqat.tok.ui.profile
 
+import android.app.Activity
 import android.content.Context
 import android.util.Log
 import android.widget.Toast
@@ -31,10 +32,12 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.AuthCredential
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
 import com.rafaqat.tok.R
 import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.theme.*
@@ -42,6 +45,85 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+
+private suspend fun tryGoogleIdOption(
+    credentialManager: CredentialManager,
+    activityContext: Context,
+    webClientId: String
+): AuthCredential? {
+    val googleIdOption = GetGoogleIdOption.Builder()
+        .setFilterByAuthorizedAccounts(false)
+        .setServerClientId(webClientId)
+        .setAutoSelectEnabled(false)
+        .build()
+    val request = GetCredentialRequest.Builder()
+        .addCredentialOption(googleIdOption)
+        .build()
+    val result = credentialManager.getCredential(activityContext, request)
+    val credential = result.credential
+    return if (credential is CustomCredential &&
+        credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+    ) {
+        val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
+        GoogleAuthProvider.getCredential(token, null)
+    } else {
+        null
+    }
+}
+
+private suspend fun tryBrowserOAuthFallback(activity: Activity): Result<Unit> {
+    return try {
+        val auth = AppSafety.safeAuth(activity)
+            ?: return Result.failure(IllegalStateException("Firebase Auth is unavailable."))
+        val pendingTask = auth.pendingAuthResult
+        if (pendingTask != null) {
+            pendingTask.await()
+            return Result.success(Unit)
+        }
+        val provider = OAuthProvider.newBuilder("google.com")
+            .addCustomParameter("prompt", "select_account")
+            .build()
+        auth.startActivityForSignInWithProvider(activity, provider).await()
+        Result.success(Unit)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
+
+fun launchBrowserGoogleSignIn(
+    context: Context,
+    scope: CoroutineScope,
+    onLoadingChanged: (Boolean) -> Unit = {},
+    onAuthSessionReady: () -> Unit = {},
+    onError: (String) -> Unit
+) {
+    val activity = AppSafety.findActivity(context)?.takeIf { AppSafety.isActivityAlive(it) }
+    if (activity == null) {
+        onError("Please reopen Vibza and try Google Sign-In again.")
+        return
+    }
+    onLoadingChanged(true)
+    scope.launch {
+        try {
+            val result = tryBrowserOAuthFallback(activity)
+            onLoadingChanged(false)
+            result.onSuccess {
+                onAuthSessionReady()
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Browser Google Sign-In was cancelled.")
+            }
+        } catch (c: CancellationException) {
+            onLoadingChanged(false)
+            throw c
+        } catch (t: Throwable) {
+            onLoadingChanged(false)
+            onError(t.localizedMessage ?: "Google Sign-In failed.")
+        }
+    }
+}
 
 fun launchRealGoogleSignIn(
     context: Context,
@@ -49,6 +131,7 @@ fun launchRealGoogleSignIn(
     clearPreviousStateFirst: Boolean = false,
     onLoadingChanged: (Boolean) -> Unit = {},
     onCredentialReady: (AuthCredential) -> Unit,
+    onAuthSessionReady: () -> Unit = {},
     onError: (String) -> Unit
 ) {
     val webClientId = try {
@@ -57,22 +140,23 @@ fun launchRealGoogleSignIn(
         ""
     }
     if (webClientId.isBlank()) {
-        onError("Google Sign-In configuration missing (default_web_client_id). Check google-services.json.")
+        onError("Google Sign-In configuration missing (default_web_client_id).")
         return
     }
 
     onLoadingChanged(true)
     scope.launch {
+        val startedAt = System.currentTimeMillis()
+        val hostActivity = AppSafety.findActivity(context)?.takeIf { AppSafety.isActivityAlive(it) }
+        val activityContext = hostActivity ?: context
+        val credentialManager = CredentialManager.create(activityContext)
+
+        var shouldTrySecondaryOrBrowser = false
+        var primaryFailureMessage = "Sign-in cancelled. Please select a Google account to continue."
+
         try {
-            val credentialManager = CredentialManager.create(context)
             if (clearPreviousStateFirst) {
-                try {
-                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (t: Throwable) {
-                    Log.w("GoogleAuth", "Could not clear credential state: ${t.message}")
-                }
+                runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
             }
 
             val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId)
@@ -82,9 +166,6 @@ fun launchRealGoogleSignIn(
                 .addCredentialOption(signInWithGoogleOption)
                 .build()
 
-            val activityContext = AppSafety.findActivity(context)
-                ?.takeIf { AppSafety.isActivityAlive(it) }
-                ?: context
             val result = credentialManager.getCredential(activityContext, request)
             val credential = result.credential
 
@@ -95,41 +176,115 @@ fun launchRealGoogleSignIn(
                 val firebaseCredential = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
                 onLoadingChanged(false)
                 onCredentialReady(firebaseCredential)
+                return@launch
             } else {
-                onLoadingChanged(false)
-                onError("Unsupported Google credential returned.")
+                shouldTrySecondaryOrBrowser = true
+                primaryFailureMessage = "Unsupported Google credential returned."
             }
         } catch (c: CancellationException) {
             onLoadingChanged(false)
             throw c
         } catch (e: GetCredentialCancellationException) {
-            Log.w("GoogleAuth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
-            onLoadingChanged(false)
-            onError("Sign-in cancelled. Please select a Google account to continue.")
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            Log.w("GoogleAuth", "Google Sign-In cancelled in ${elapsedMs}ms: ${e.message}", e)
+            // If Play Services / OEM ROM dismissed the bottom-sheet instantly (< 850ms), auto-recover via fallbacks
+            if (elapsedMs < 850L) {
+                shouldTrySecondaryOrBrowser = true
+            } else {
+                onLoadingChanged(false)
+                onError("Sign-in cancelled. Tap Continue with Google or use Browser Sign-In below.")
+                return@launch
+            }
         } catch (e: NoCredentialException) {
-            Log.w("GoogleAuth", "No Google credentials found on device: ${e.message}", e)
-            onLoadingChanged(false)
-            onError("No Google account found or SHA-1 fingerprint not registered in Firebase.")
+            Log.w("GoogleAuth", "NoCredentialException from primary option: ${e.message}", e)
+            shouldTrySecondaryOrBrowser = true
+            primaryFailureMessage = "No Google credential returned. Trying backup sign-in..."
         } catch (e: GetCredentialException) {
             Log.e("GoogleAuth", "Credential Manager error: ${e.type} - ${e.message}", e)
-            onLoadingChanged(false)
-            onError("Google Sign-In error: ${e.localizedMessage ?: e.type}")
+            shouldTrySecondaryOrBrowser = true
+            primaryFailureMessage = e.localizedMessage ?: e.type
         } catch (t: Throwable) {
             Log.e("GoogleAuth", "Unexpected Google Sign-In failure", t)
-            onLoadingChanged(false)
-            onError("Google Sign-In failed: ${t.localizedMessage ?: "Unknown error"}")
+            shouldTrySecondaryOrBrowser = true
+            primaryFailureMessage = t.localizedMessage ?: "Google Sign-In failed"
         }
+
+        if (!shouldTrySecondaryOrBrowser) {
+            onLoadingChanged(false)
+            onError(primaryFailureMessage)
+            return@launch
+        }
+
+        // Tier 2: Clear stale Credential Manager state & try GetGoogleIdOption
+        try {
+            runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
+            val fallbackCred = tryGoogleIdOption(credentialManager, activityContext, webClientId)
+            if (fallbackCred != null) {
+                onLoadingChanged(false)
+                onCredentialReady(fallbackCred)
+                return@launch
+            }
+        } catch (c: CancellationException) {
+            onLoadingChanged(false)
+            throw c
+        } catch (t: Throwable) {
+            Log.w("GoogleAuth", "Secondary GetGoogleIdOption fallback failed: ${t.message}")
+        }
+
+        // Tier 3: Firebase Browser OAuth (works even on OEM ROMs or before SHA-1 propagation)
+        if (hostActivity != null) {
+            try {
+                val browserResult = tryBrowserOAuthFallback(hostActivity)
+                onLoadingChanged(false)
+                browserResult.onSuccess {
+                    onAuthSessionReady()
+                }.onFailure { err ->
+                    Log.w("GoogleAuth", "Browser OAuth fallback failed", err)
+                    onError(err.localizedMessage ?: primaryFailureMessage)
+                }
+                return@launch
+            } catch (c: CancellationException) {
+                onLoadingChanged(false)
+                throw c
+            } catch (t: Throwable) {
+                onLoadingChanged(false)
+                onError(t.localizedMessage ?: primaryFailureMessage)
+                return@launch
+            }
+        }
+
+        onLoadingChanged(false)
+        onError(primaryFailureMessage)
     }
 }
 
 @Composable
 fun TikTokGoogleLoginScreen(
     onGoogleCredential: (AuthCredential) -> Unit,
+    onAuthSessionReady: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var isLoading by remember { mutableStateOf(false) }
+    var clearOnNextTry by remember { mutableStateOf(false) }
+    var lastStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val pendingTask = runCatching { AppSafety.safeAuth(context)?.pendingAuthResult }.getOrNull()
+        if (pendingTask != null) {
+            isLoading = true
+            runCatching { pendingTask.await() }
+                .onSuccess {
+                    isLoading = false
+                    lastStatusMessage = null
+                    onAuthSessionReady()
+                }
+                .onFailure {
+                    isLoading = false
+                }
+        }
+    }
 
     LaunchedEffect(isLoading) {
         if (isLoading) {
@@ -230,18 +385,46 @@ fun TikTokGoogleLoginScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                lastStatusMessage?.let { status ->
+                    Surface(
+                        color = AuroraCoral.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, AuroraCoral.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    ) {
+                        Text(
+                            text = status,
+                            color = AuroraIvory,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+
                 Surface(
                     onClick = {
                         if (!isLoading) {
+                            lastStatusMessage = null
                             launchRealGoogleSignIn(
                                 context = context,
                                 scope = coroutineScope,
-                                clearPreviousStateFirst = false,
+                                clearPreviousStateFirst = clearOnNextTry,
                                 onLoadingChanged = { isLoading = it },
                                 onCredentialReady = { credential ->
+                                    clearOnNextTry = false
                                     onGoogleCredential(credential)
                                 },
+                                onAuthSessionReady = {
+                                    clearOnNextTry = false
+                                    onAuthSessionReady()
+                                },
                                 onError = { msg ->
+                                    clearOnNextTry = true
+                                    lastStatusMessage = msg
                                     AppSafety.safeToast(context, msg, Toast.LENGTH_LONG)
                                 }
                             )
@@ -301,7 +484,39 @@ fun TikTokGoogleLoginScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                TextButton(
+                    onClick = {
+                        if (!isLoading) {
+                            lastStatusMessage = null
+                            launchBrowserGoogleSignIn(
+                                context = context,
+                                scope = coroutineScope,
+                                onLoadingChanged = { isLoading = it },
+                                onAuthSessionReady = {
+                                    clearOnNextTry = false
+                                    onAuthSessionReady()
+                                },
+                                onError = { msg ->
+                                    lastStatusMessage = msg
+                                    AppSafety.safeToast(context, msg, Toast.LENGTH_LONG)
+                                }
+                            )
+                        }
+                    },
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("browser_google_signin_btn")
+                ) {
+                    Text(
+                        text = "Having trouble? Sign in via Browser",
+                        color = AuroraEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
                     text = "By continuing, you agree to Vibza Terms of Service and confirm that you have read our Privacy Policy.",

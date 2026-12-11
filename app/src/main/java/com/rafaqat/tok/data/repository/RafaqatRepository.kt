@@ -479,75 +479,96 @@ class RafaqatRepository @JvmOverloads constructor(
         try {
             val authResult = auth.signInWithCredential(authCredential).await()
             val firebaseUser = authResult.user ?: return@withContext Result.failure(Exception("Authentication failed"))
-            val uid = firebaseUser.uid
-            val name = firebaseUser.displayName ?: "Creator"
-            val email = firebaseUser.email ?: ""
-            val photo = firebaseUser.photoUrl?.toString() ?: ""
-            val generatedInviteCode = generateInviteCodeForUid(uid)
-
-            val userRef = db.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
-            val doc = userRef.get().await()
-            val user = if (!doc.exists()) {
-                val generatedUsername = if (email.isNotBlank()) {
-                    email.substringBefore("@").replace(Regex("[^a-zA-Z0-9_]"), "_")
-                } else {
-                    "user_${uid.take(6)}"
-                }
-                val newUser = RafaqatUser(
-                    uid = uid,
-                    name = name,
-                    displayName = name,
-                    username = generatedUsername,
-                    email = email,
-                    photoUrl = photo,
-                    avatarUrl = photo,
-                    googleAccountName = name,
-                    isGoogleLinked = true,
-                    inviteCode = generatedInviteCode,
-                    signupDeviceId = deviceId,
-                    bio = "New creator on Vibza ✨"
-                )
-                userRef.set(newUser).await()
-                newUser
-            } else {
-                val updates = mutableMapOf<String, Any>(
-                    "isGoogleLinked" to true,
-                    "googleAccountName" to name
-                )
-                if (doc.getString("inviteCode").isNullOrBlank()) {
-                    updates["inviteCode"] = generatedInviteCode
-                }
-                if (deviceId.isNotBlank() && doc.getString("signupDeviceId").isNullOrBlank()) {
-                    updates["signupDeviceId"] = deviceId
-                }
-                if (email.isNotBlank() && doc.getString("email").isNullOrBlank()) {
-                    updates["email"] = email
-                }
-                if (photo.isNotBlank() && doc.getString("photoUrl").isNullOrBlank()) {
-                    updates["photoUrl"] = photo
-                }
-                if (photo.isNotBlank() && doc.getString("avatarUrl").isNullOrBlank()) {
-                    updates["avatarUrl"] = photo
-                }
-                userRef.set(updates, SetOptions.merge()).await()
-                mapDocToRafaqatUser(doc)
-                    ?: RafaqatUser(
-                        uid = uid,
-                        name = name,
-                        displayName = name,
-                        email = email,
-                        photoUrl = photo,
-                        avatarUrl = photo,
-                        inviteCode = generatedInviteCode,
-                        signupDeviceId = deviceId
-                    )
-            }
-            Result.success(user)
+            Result.success(upsertSignedInUserDoc(firebaseUser, deviceId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("RafaqatRepository", "Google sign in error", e)
             Result.failure(e)
+        }
+    }
+
+    suspend fun syncSignedInFirebaseUser(
+        deviceId: String = ""
+    ): Result<RafaqatUser> = withContext(Dispatchers.IO) {
+        try {
+            val firebaseUser = auth.currentUser
+                ?: return@withContext Result.failure(Exception("No active signed-in Google account."))
+            Result.success(upsertSignedInUserDoc(firebaseUser, deviceId))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("RafaqatRepository", "OAuth session sync error", e)
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun upsertSignedInUserDoc(
+        firebaseUser: FirebaseUser,
+        deviceId: String
+    ): RafaqatUser {
+        val uid = firebaseUser.uid
+        val name = firebaseUser.displayName ?: "Creator"
+        val email = firebaseUser.email ?: ""
+        val photo = firebaseUser.photoUrl?.toString() ?: ""
+        val generatedInviteCode = generateInviteCodeForUid(uid)
+
+        val userRef = db.collection(RafaqatTokConfig.COLLECTION_USERS).document(uid)
+        val doc = userRef.get().await()
+        return if (!doc.exists()) {
+            val generatedUsername = if (email.isNotBlank()) {
+                email.substringBefore("@").replace(Regex("[^a-zA-Z0-9_]"), "_")
+            } else {
+                "user_${uid.take(6)}"
+            }
+            val newUser = RafaqatUser(
+                uid = uid,
+                name = name,
+                displayName = name,
+                username = generatedUsername,
+                email = email,
+                photoUrl = photo,
+                avatarUrl = photo,
+                googleAccountName = name,
+                isGoogleLinked = true,
+                inviteCode = generatedInviteCode,
+                signupDeviceId = deviceId,
+                bio = "New creator on Vibza ✨"
+            )
+            userRef.set(newUser).await()
+            newUser
+        } else {
+            val updates = mutableMapOf<String, Any>(
+                "isGoogleLinked" to true,
+                "googleAccountName" to name
+            )
+            if (doc.getString("inviteCode").isNullOrBlank()) {
+                updates["inviteCode"] = generatedInviteCode
+            }
+            if (deviceId.isNotBlank() && doc.getString("signupDeviceId").isNullOrBlank()) {
+                updates["signupDeviceId"] = deviceId
+            }
+            if (email.isNotBlank() && doc.getString("email").isNullOrBlank()) {
+                updates["email"] = email
+            }
+            if (photo.isNotBlank() && doc.getString("photoUrl").isNullOrBlank()) {
+                updates["photoUrl"] = photo
+            }
+            if (photo.isNotBlank() && doc.getString("avatarUrl").isNullOrBlank()) {
+                updates["avatarUrl"] = photo
+            }
+            userRef.set(updates, SetOptions.merge()).await()
+            mapDocToRafaqatUser(doc)
+                ?: RafaqatUser(
+                    uid = uid,
+                    name = name,
+                    displayName = name,
+                    email = email,
+                    photoUrl = photo,
+                    avatarUrl = photo,
+                    inviteCode = generatedInviteCode,
+                    signupDeviceId = deviceId
+                )
         }
     }
 

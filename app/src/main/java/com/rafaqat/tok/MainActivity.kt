@@ -4,11 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -128,7 +130,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppSafety.ensureFirebaseApp(this)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         pendingDeepLink = extractDeepLinkFromIntent(intent)
 
         setContent {
@@ -443,6 +448,9 @@ fun RafaqatTokAppRoot(
                                 onGoogleCredential = { credential ->
                                     viewModel.signInWithCredential(credential, context)
                                 },
+                                onGoogleSessionReady = {
+                                    viewModel.completeExistingFirebaseSignIn(context)
+                                },
                                 onUserAvatarClick = { clickedUid ->
                                     if (clickedUid.isBlank() || clickedUid == currentUserId) {
                                         currentTab = MainNavTab.PROFILE
@@ -555,6 +563,9 @@ fun RafaqatTokAppRoot(
                                 remoteConfig = remoteConfig,
                                 onGoogleCredential = { credential ->
                                     viewModel.signInWithCredential(credential, context)
+                                },
+                                onGoogleSessionReady = {
+                                    viewModel.completeExistingFirebaseSignIn(context)
                                 },
                                 onLogout = { viewModel.logout(context) },
                                 onDeleteAccount = { onDone -> viewModel.deleteOwnAccount(context, onDone) },

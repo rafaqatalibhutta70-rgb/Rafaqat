@@ -161,6 +161,7 @@ fun TikTokFeedScreen(
     feedStatus: PublicFeedResult = PublicFeedResult(isLoading = false),
     onRetryFeed: () -> Unit = {},
     onGoogleCredential: ((AuthCredential) -> Unit)? = null,
+    onGoogleSessionReady: (() -> Unit)? = null,
     onUserAvatarClick: (String) -> Unit = {},
     onUploadClick: () -> Unit = {},
     onToggleLike: (String) -> Unit = {},
@@ -460,6 +461,7 @@ fun TikTokFeedScreen(
                                         scope = scope,
                                         onLoadingChanged = { isGoogleSigningIn = it },
                                         onCredentialReady = onGoogleCredential,
+                                        onAuthSessionReady = { onGoogleSessionReady?.invoke() },
                                         onError = { msg ->
                                             AppSafety.safeToast(context, msg)
                                             onUploadClick()

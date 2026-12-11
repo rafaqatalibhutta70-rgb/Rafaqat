@@ -783,24 +783,40 @@ class RafaqatTokViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val deviceId = context?.let { SavedAccountsStore.getOrCreateInstallDeviceId(it) } ?: ""
             val result = repository.signInWithGoogleCredential(credential, deviceId)
-            result.onSuccess { signedUser ->
-                if (context != null) {
-                    SavedAccountsStore.saveAccount(context, signedUser)
-                    val pendingInvite = SavedAccountsStore.getPendingInviteCode(context)
-                    if (pendingInvite.isNotBlank() && signedUser.referredByUid.isBlank()) {
-                        repository.claimInviteCode(pendingInvite, deviceId).onSuccess { inviterName ->
-                            SavedAccountsStore.clearPendingInviteCode(context)
-                            showBanner("Signed in & linked to @$inviterName's invite!")
-                            return@launch
-                        }.onFailure {
-                            SavedAccountsStore.clearPendingInviteCode(context)
-                        }
+            handleSignInResult(result, context, deviceId)
+        }
+    }
+
+    fun completeExistingFirebaseSignIn(context: Context? = null) {
+        viewModelScope.launch {
+            val deviceId = context?.let { SavedAccountsStore.getOrCreateInstallDeviceId(it) } ?: ""
+            val result = repository.syncSignedInFirebaseUser(deviceId)
+            handleSignInResult(result, context, deviceId)
+        }
+    }
+
+    private suspend fun handleSignInResult(
+        result: Result<com.rafaqat.tok.data.model.RafaqatUser>,
+        context: Context?,
+        deviceId: String
+    ) {
+        result.onSuccess { signedUser ->
+            if (context != null) {
+                SavedAccountsStore.saveAccount(context, signedUser)
+                val pendingInvite = SavedAccountsStore.getPendingInviteCode(context)
+                if (pendingInvite.isNotBlank() && signedUser.referredByUid.isBlank()) {
+                    repository.claimInviteCode(pendingInvite, deviceId).onSuccess { inviterName ->
+                        SavedAccountsStore.clearPendingInviteCode(context)
+                        showBanner("Signed in & linked to @$inviterName's invite!")
+                        return
+                    }.onFailure {
+                        SavedAccountsStore.clearPendingInviteCode(context)
                     }
                 }
-                showBanner("Signed in as ${signedUser.displayName.ifBlank { signedUser.email.ifBlank { "Creator" } }}!")
-            }.onFailure { err ->
-                showBanner("Sign in error: ${err.message ?: "Authentication failed"}")
             }
+            showBanner("Signed in as ${signedUser.displayName.ifBlank { signedUser.email.ifBlank { "Creator" } }}!")
+        }.onFailure { err ->
+            showBanner("Sign in error: ${err.message ?: "Authentication failed"}")
         }
     }
 

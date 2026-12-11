@@ -190,6 +190,7 @@ fun TikTokProfileScreen(
     adsConfig: AdsConfig = AdsConfig(),
     remoteConfig: RemoteAppConfig = RemoteAppConfig(),
     onGoogleCredential: (com.google.firebase.auth.AuthCredential) -> Unit = {},
+    onGoogleSessionReady: () -> Unit = {},
     onLogout: () -> Unit = {},
     onDeleteAccount: ((Result<Unit>) -> Unit) -> Unit = {},
     onToggleFollow: (String, Boolean) -> Unit = { _, _ -> },
@@ -217,7 +218,8 @@ fun TikTokProfileScreen(
 
     if (!isUserLoggedIn && isOwnProfile) {
         TikTokGoogleLoginScreen(
-            onGoogleCredential = onGoogleCredential
+            onGoogleCredential = onGoogleCredential,
+            onAuthSessionReady = onGoogleSessionReady
         )
         return
     }
