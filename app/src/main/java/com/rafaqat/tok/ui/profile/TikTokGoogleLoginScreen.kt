@@ -1,13 +1,7 @@
 package com.rafaqat.tok.ui.profile
 
-import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 import android.util.Log
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -16,9 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -45,7 +37,6 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.AuthCredential
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.OAuthProvider
 import com.rafaqat.tok.R
 import com.rafaqat.tok.safety.AppSafety
 import com.rafaqat.tok.ui.theme.*
@@ -53,34 +44,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
-import java.security.MessageDigest
-
-@Suppress("DEPRECATION")
-private fun getAppSigningSha1(context: Context): String {
-    return try {
-        val pm = context.packageManager
-        val pkgName = context.packageName
-        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val pkgInfo = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
-            val signingInfo = pkgInfo.signingInfo
-            val signatures = if (signingInfo?.hasMultipleSigners() == true) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo?.signingCertificateHistory
-            }
-            signatures?.firstOrNull()?.toByteArray()
-        } else {
-            val pkgInfo = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
-            pkgInfo.signatures?.firstOrNull()?.toByteArray()
-        }
-        if (certBytes == null) return ""
-        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
-        digest.joinToString(":") { byte -> "%02X".format(byte) }
-    } catch (_: Throwable) {
-        ""
-    }
-}
 
 private suspend fun tryGoogleIdOption(
     credentialManager: CredentialManager,
@@ -107,59 +70,6 @@ private suspend fun tryGoogleIdOption(
     }
 }
 
-private suspend fun tryBrowserOAuthFallback(activity: Activity): Result<Unit> {
-    return try {
-        val auth = AppSafety.safeAuth(activity)
-            ?: return Result.failure(IllegalStateException("Firebase Auth is unavailable."))
-        val pendingTask = auth.pendingAuthResult
-        if (pendingTask != null) {
-            pendingTask.await()
-            return Result.success(Unit)
-        }
-        val provider = OAuthProvider.newBuilder("google.com")
-            .addCustomParameter("prompt", "select_account")
-            .build()
-        auth.startActivityForSignInWithProvider(activity, provider).await()
-        Result.success(Unit)
-    } catch (c: CancellationException) {
-        throw c
-    } catch (t: Throwable) {
-        Result.failure(t)
-    }
-}
-
-fun launchBrowserGoogleSignIn(
-    context: Context,
-    scope: CoroutineScope,
-    onLoadingChanged: (Boolean) -> Unit = {},
-    onAuthSessionReady: () -> Unit = {},
-    onError: (String) -> Unit
-) {
-    val activity = AppSafety.findActivity(context)?.takeIf { AppSafety.isActivityAlive(it) }
-    if (activity == null) {
-        onError("Please reopen Vibza and try Google Sign-In again.")
-        return
-    }
-    onLoadingChanged(true)
-    scope.launch {
-        try {
-            val result = tryBrowserOAuthFallback(activity)
-            onLoadingChanged(false)
-            result.onSuccess {
-                onAuthSessionReady()
-            }.onFailure { err ->
-                onError(err.localizedMessage ?: "Browser Google Sign-In was cancelled.")
-            }
-        } catch (c: CancellationException) {
-            onLoadingChanged(false)
-            throw c
-        } catch (t: Throwable) {
-            onLoadingChanged(false)
-            onError(t.localizedMessage ?: "Google Sign-In failed.")
-        }
-    }
-}
-
 fun launchRealGoogleSignIn(
     context: Context,
     scope: CoroutineScope,
@@ -181,13 +91,12 @@ fun launchRealGoogleSignIn(
 
     onLoadingChanged(true)
     scope.launch {
-        val startedAt = System.currentTimeMillis()
         val hostActivity = AppSafety.findActivity(context)?.takeIf { AppSafety.isActivityAlive(it) }
         val activityContext = hostActivity ?: context
         val credentialManager = CredentialManager.create(activityContext)
 
-        var shouldTrySecondaryOrBrowser = false
-        var primaryFailureMessage = "Sign-in cancelled. Tap Sign in via Browser below to continue."
+        var shouldTrySecondary = false
+        var primaryFailureMessage = "Google Sign-In failed. Please try again."
 
         try {
             if (clearPreviousStateFirst) {
@@ -213,79 +122,49 @@ fun launchRealGoogleSignIn(
                 onCredentialReady(firebaseCredential)
                 return@launch
             } else {
-                shouldTrySecondaryOrBrowser = true
+                shouldTrySecondary = true
                 primaryFailureMessage = "Unsupported Google credential returned."
             }
         } catch (c: CancellationException) {
             onLoadingChanged(false)
             throw c
         } catch (e: GetCredentialCancellationException) {
-            val elapsedMs = System.currentTimeMillis() - startedAt
-            Log.w("GoogleAuth", "Google Sign-In cancelled in ${elapsedMs}ms (retry=$clearPreviousStateFirst): ${e.message}", e)
-            // Play Services often takes 1-2.5s over mobile data before dismissing due to SHA-1/OAuth mismatch on renamed packages;
-            // auto-recover via Tier 2 / Browser OAuth when dismissed quickly OR on retry tap.
-            if (clearPreviousStateFirst || elapsedMs < 2_500L) {
-                shouldTrySecondaryOrBrowser = true
-            } else {
-                onLoadingChanged(false)
-                onError("Sign-in cancelled. Tap Continue with Google again or use Sign in via Browser below.")
-                return@launch
-            }
+            Log.w("GoogleAuth", "Google Sign-In cancelled by user: ${e.message}", e)
+            onLoadingChanged(false)
+            onError("Google Sign-In cancelled. Please try again.")
+            return@launch
         } catch (e: NoCredentialException) {
             Log.w("GoogleAuth", "NoCredentialException from primary option: ${e.message}", e)
-            shouldTrySecondaryOrBrowser = true
-            primaryFailureMessage = "No Google credential returned. Opening backup sign-in..."
+            shouldTrySecondary = true
+            primaryFailureMessage = "No Google account found on this device."
         } catch (e: GetCredentialException) {
             Log.e("GoogleAuth", "Credential Manager error: ${e.type} - ${e.message}", e)
-            shouldTrySecondaryOrBrowser = true
-            primaryFailureMessage = e.localizedMessage ?: e.type
+            shouldTrySecondary = true
+            primaryFailureMessage = e.localizedMessage ?: "Google Sign-In could not connect."
         } catch (t: Throwable) {
             Log.e("GoogleAuth", "Unexpected Google Sign-In failure", t)
-            shouldTrySecondaryOrBrowser = true
-            primaryFailureMessage = t.localizedMessage ?: "Google Sign-In failed"
+            shouldTrySecondary = true
+            primaryFailureMessage = t.localizedMessage ?: "Google Sign-In failed."
         }
 
-        if (!shouldTrySecondaryOrBrowser) {
-            onLoadingChanged(false)
-            onError(primaryFailureMessage)
-            return@launch
-        }
-
-        // Tier 2: Clear stale Credential Manager state & try GetGoogleIdOption
-        try {
-            runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
-            val fallbackCred = tryGoogleIdOption(credentialManager, activityContext, webClientId)
-            if (fallbackCred != null) {
-                onLoadingChanged(false)
-                onCredentialReady(fallbackCred)
-                return@launch
-            }
-        } catch (c: CancellationException) {
-            onLoadingChanged(false)
-            throw c
-        } catch (t: Throwable) {
-            Log.w("GoogleAuth", "Secondary GetGoogleIdOption fallback failed: ${t.message}")
-        }
-
-        // Tier 3: Firebase Browser OAuth (works on every package ID & device without SHA-1 dependency)
-        if (hostActivity != null) {
+        if (shouldTrySecondary) {
             try {
-                val browserResult = tryBrowserOAuthFallback(hostActivity)
-                onLoadingChanged(false)
-                browserResult.onSuccess {
-                    onAuthSessionReady()
-                }.onFailure { err ->
-                    Log.w("GoogleAuth", "Browser OAuth fallback failed", err)
-                    onError(err.localizedMessage ?: primaryFailureMessage)
+                runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
+                val fallbackCred = tryGoogleIdOption(credentialManager, activityContext, webClientId)
+                if (fallbackCred != null) {
+                    onLoadingChanged(false)
+                    onCredentialReady(fallbackCred)
+                    return@launch
                 }
-                return@launch
             } catch (c: CancellationException) {
                 onLoadingChanged(false)
                 throw c
-            } catch (t: Throwable) {
+            } catch (e: GetCredentialCancellationException) {
                 onLoadingChanged(false)
-                onError(t.localizedMessage ?: primaryFailureMessage)
+                onError("Google Sign-In cancelled. Please try again.")
                 return@launch
+            } catch (t: Throwable) {
+                Log.w("GoogleAuth", "Secondary GetGoogleIdOption fallback failed: ${t.message}")
             }
         }
 
@@ -306,25 +185,9 @@ fun TikTokGoogleLoginScreen(
     var clearOnNextTry by remember { mutableStateOf(false) }
     var lastStatusMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        val pendingTask = runCatching { AppSafety.safeAuth(context)?.pendingAuthResult }.getOrNull()
-        if (pendingTask != null) {
-            isLoading = true
-            runCatching { pendingTask.await() }
-                .onSuccess {
-                    isLoading = false
-                    lastStatusMessage = null
-                    onAuthSessionReady()
-                }
-                .onFailure {
-                    isLoading = false
-                }
-        }
-    }
-
     LaunchedEffect(isLoading) {
         if (isLoading) {
-            delay(60_000L)
+            delay(45_000L)
             isLoading = false
         }
     }
@@ -342,7 +205,7 @@ fun TikTokGoogleLoginScreen(
                 .fillMaxWidth()
                 .heightIn(min = viewportMinHeight)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -353,8 +216,8 @@ fun TikTokGoogleLoginScreen(
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
-                            .size(76.dp)
-                            .clip(RoundedCornerShape(24.dp))
+                            .size(72.dp)
+                            .clip(RoundedCornerShape(22.dp))
                             .background(
                                 Brush.linearGradient(
                                     listOf(AuroraEmerald.copy(alpha = 0.55f), AuroraAmberGold.copy(alpha = 0.55f))
@@ -363,7 +226,7 @@ fun TikTokGoogleLoginScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .size(66.dp)
+                            .size(64.dp)
                             .clip(RoundedCornerShape(20.dp))
                             .background(TikTokElevatedSurface),
                         contentAlignment = Alignment.Center
@@ -372,7 +235,7 @@ fun TikTokGoogleLoginScreen(
                             imageVector = Icons.Default.Videocam,
                             contentDescription = "Vibza Studio",
                             tint = AuroraEmerald,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
@@ -396,10 +259,10 @@ fun TikTokGoogleLoginScreen(
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,
                     lineHeight = 18.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp)
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
 
                 Card(
                     colors = CardDefaults.cardColors(containerColor = TikTokCardGray),
@@ -424,74 +287,25 @@ fun TikTokGoogleLoginScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp)
+                    .padding(bottom = 12.dp)
             ) {
                 lastStatusMessage?.let { status ->
-                    val apkSha1 = remember(context) { getAppSigningSha1(context) }
-                    val isCertOrConfigError = remember(status) {
-                        val lower = status.lowercase()
-                        lower.contains("certificate") ||
-                            lower.contains("hash") ||
-                            lower.contains("17064") ||
-                            lower.contains("developer") ||
-                            lower.contains("cancelled") ||
-                            lower.contains("unauthorized")
-                    }
                     Surface(
                         color = AuroraCoral.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, AuroraCoral.copy(alpha = 0.45f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 10.dp)
+                            .padding(bottom = 12.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = status,
-                                color = AuroraIvory,
-                                fontSize = 12.sp,
-                                textAlign = TextAlign.Center,
-                                lineHeight = 16.sp
-                            )
-                            if (isCertOrConfigError && apkSha1.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "Installed APK SHA-1: $apkSha1",
-                                    color = AuroraAmberGold,
-                                    fontSize = 10.sp,
-                                    textAlign = TextAlign.Center,
-                                    lineHeight = 14.sp
-                                )
-                                TextButton(
-                                    onClick = {
-                                        runCatching {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            cm?.setPrimaryClip(ClipData.newPlainText("APK SHA-1", apkSha1))
-                                            AppSafety.safeToast(context, "APK SHA-1 copied!", Toast.LENGTH_SHORT)
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 36.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ContentCopy,
-                                        contentDescription = "Copy APK SHA-1",
-                                        tint = AuroraEmerald,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "Copy APK SHA-1",
-                                        color = AuroraEmerald,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
+                        Text(
+                            text = status,
+                            color = AuroraIvory,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
                     }
                 }
 
@@ -520,11 +334,11 @@ fun TikTokGoogleLoginScreen(
                         }
                     },
                     enabled = !isLoading,
-                    shape = RoundedCornerShape(26.dp),
+                    shape = RoundedCornerShape(28.dp),
                     color = Color.White,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
+                        .height(52.dp)
                         .testTag("continue_with_google_btn")
                 ) {
                     Row(
@@ -573,59 +387,12 @@ fun TikTokGoogleLoginScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                OutlinedButton(
-                    onClick = {
-                        if (!isLoading) {
-                            lastStatusMessage = null
-                            launchBrowserGoogleSignIn(
-                                context = context,
-                                scope = coroutineScope,
-                                onLoadingChanged = { isLoading = it },
-                                onAuthSessionReady = {
-                                    clearOnNextTry = false
-                                    onAuthSessionReady()
-                                },
-                                onError = { msg ->
-                                    lastStatusMessage = msg
-                                }
-                            )
-                        }
-                    },
-                    enabled = !isLoading,
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, AuroraEmerald.copy(alpha = 0.65f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = AuroraEmerald.copy(alpha = 0.08f),
-                        contentColor = AuroraEmerald
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("browser_google_signin_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                        contentDescription = null,
-                        tint = AuroraEmerald,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Sign in via Browser",
-                        color = AuroraEmerald,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Text(
                     text = "By continuing, you agree to Vibza Terms of Service and confirm that you have read our Privacy Policy.",
                     color = TikTokMutedGray,
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     textAlign = TextAlign.Center,
                     lineHeight = 14.sp,
                     modifier = Modifier.padding(horizontal = 8.dp)
@@ -648,7 +415,7 @@ private fun FeatureRow(text: String) {
         Text(
             text = text,
             color = TikTokWhite,
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium
         )
     }

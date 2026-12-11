@@ -65,30 +65,27 @@ jobs:
             if [ -n "$KEYSTORE_BASE64" ]; then
               printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > debug.keystore
               echo "Restored debug.keystore from KEYSTORE_BASE64 secret"
-            elif [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-              echo "Restored debug.keystore from debug.keystore.base64"
             else
-              FOUND_KS=""
-              while IFS= read -r COMMIT_HASH; do
-                [ -z "$COMMIT_HASH" ] && continue
-                MATCH_KS=$(git ls-tree -r --name-only "$COMMIT_HASH" | grep -E '(^|/)debug\.keystore\.base64$' | head -n 1 || true)
-                if [ -n "$MATCH_KS" ]; then
-                  git show "${COMMIT_HASH}:${MATCH_KS}" | tr -d '\n\r ' | base64 -d > debug.keystore
-                  FOUND_KS="${COMMIT_HASH}:${MATCH_KS}"
-                  echo "Restored debug.keystore from git history (${FOUND_KS})"
-                  break
+              FOUND_B64=$(find . -maxdepth 2 -name '*keystore*.base64' -type f | head -n 1 || true)
+              if [ -n "$FOUND_B64" ]; then
+                tr -d '\n\r ' < "$FOUND_B64" | base64 -d > debug.keystore
+                echo "Restored debug.keystore from ${FOUND_B64}"
+              else
+                FOUND_KS=""
+                while IFS= read -r COMMIT_HASH; do
+                  [ -z "$COMMIT_HASH" ] && continue
+                  MATCH_KS=$(git ls-tree -r --name-only "$COMMIT_HASH" | grep -E '(^|/)[^/]*keystore[^/]*\.base64$' | head -n 1 || true)
+                  if [ -n "$MATCH_KS" ]; then
+                    git show "${COMMIT_HASH}:${MATCH_KS}" | tr -d '\n\r ' | base64 -d > debug.keystore
+                    FOUND_KS="${COMMIT_HASH}:${MATCH_KS}"
+                    echo "Restored debug.keystore from git history (${FOUND_KS})"
+                    break
+                  fi
+                done < <(git rev-list --all -n 80)
+                if [ -z "$FOUND_KS" ]; then
+                  echo "::error::Missing debug.keystore.base64 (excluded by AI Studio GitHub sync). Upload debug.keystore.base64 to GitHub or add KEYSTORE_BASE64 in Settings -> Secrets -> Actions so the APK matches APKPure signature 2c55307fe25057e2d97a683d7a9a2d67404cbe15."
+                  exit 1
                 fi
-              done < <(git rev-list --all -n 80)
-              if [ -z "$FOUND_KS" ]; then
-                echo "::warning::debug.keystore.base64 was not synced; generating fallback debug.keystore via keytool."
-                keytool -genkeypair -noprompt \
-                  -keystore debug.keystore \
-                  -storepass android \
-                  -keypass android \
-                  -alias androiddebugkey \
-                  -keyalg RSA -keysize 2048 -validity 10000 \
-                  -dname "CN=Android Debug,O=Android,C=US"
               fi
             fi
           fi
